@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speech Studio</title>
+<style>
+:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+body { margin: 0; }
+main { max-width: 40rem; margin: 8vh auto; padding: 0 1.25rem; }
+h1 { line-height: 1.1; }
+form { display: grid; gap: 1rem; }
+label { display: grid; gap: .25rem; }
+textarea, input, button { font: inherit; padding: .6rem; }
+textarea { resize: vertical; }
+button { justify-self: start; }
+audio { width: 100%; margin: .75rem 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Speech Studio</h1>
+  <form autocomplete="off">
+    <label>Access token <input id="token" type="password" required></label>
+    <label>Text <textarea id="text" rows="6" maxlength="4096" required></textarea></label>
+    <button type="submit">Generate speech</button>
+  </form>
+  <p id="status" role="status"></p>
+  <section id="result" aria-label="Generated speech" hidden>
+    <audio controls></audio>
+    <a download="speech.wav">Download WAV</a>
+  </section>
+</main>
+<script>
+const form = document.querySelector('form');
+const token = document.querySelector('#token');
+const text = document.querySelector('#text');
+const button = document.querySelector('button');
+const status = document.querySelector('#status');
+const result = document.querySelector('#result');
+const player = document.querySelector('audio');
+const download = document.querySelector('[download]');
+let audioUrl;
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!text.value.trim()) {
+    status.textContent = 'Enter some text.';
+    return;
+  }
+  button.disabled = true;
+  result.hidden = true;
+  player.removeAttribute('src');
+  player.load();
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+  status.textContent = 'Generating speech…';
+  try {
+    const headers = {Authorization: 'Bearer ' + token.value.trim()};
+    const metadata = await fetch('/studio/config', {headers});
+    if (!metadata.ok) throw new Error('Check your access token.');
+    const {model, voice} = await metadata.json();
+    const response = await fetch('/v1/audio/speech', {
+      method: 'POST',
+      headers: {...headers, 'Content-Type': 'application/json'},
+      body: JSON.stringify({model, voice, input: text.value, response_format: 'wav'}),
+    });
+    if (!response.ok) {
+      const {error} = await response.json();
+      throw new Error(error.message);
+    }
+    audioUrl = URL.createObjectURL(await response.blob());
+    player.src = audioUrl;
+    download.href = audioUrl;
+    result.hidden = false;
+    status.textContent = 'Speech ready.';
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
