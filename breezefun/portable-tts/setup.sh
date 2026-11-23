@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-venv="${TTS_VENV:-$here/.venv-breeze}"
-"${TTS_SETUP_PYTHON:-python3.14}" -m venv "$venv"
-case $(uname -s) in
-    Linux) mlx='mlx[cpu]==0.32.4' ;;
-    Darwin) mlx='mlx==0.32.4' ;;
-    *) echo "Breeze setup supports Linux and Apple Silicon macOS." >&2; exit 1 ;;
-esac
-"$venv/bin/python" -m pip install "$mlx" 'mlx-audio==0.6.1' 'transformers==5.20.2' soundfile
+venv="${TTS_VENV:-$here/.venv-chatterbox}"
+"${TTS_SETUP_PYTHON:-python3.11}" -m venv "$venv"
+if [ "$(uname -s)" = Linux ]; then
+    "$venv/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu \
+        torch==2.6.0 torchaudio==2.6.0
+fi
+# Chatterbox's Perth watermarker still imports pkg_resources.
+"$venv/bin/python" -m pip install 'setuptools<82' 'chatterbox-tts==0.1.7'

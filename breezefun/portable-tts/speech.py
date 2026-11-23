@@ -4,8 +4,6 @@ import argparse
 import hmac
 import io
 import json
-import os
-import platform
 import sys
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,35 +17,29 @@ def read_config(path):
         return json.load(source)
 
 
-class Breeze:
-    def __init__(self, model_path, reference, transcript, device):
-        self.model_path = model_path
+class Chatterbox:
+    def __init__(self, reference):
         self.reference = reference
-        self.transcript = transcript
-        self.device = device
         self.model = None
 
     def __call__(self, text):
-        import mlx.core as mx
-        import numpy as np
         import soundfile
-        from mlx_audio.tts import load
+        import torch
+        from chatterbox.tts_turbo import ChatterboxTurboTTS
 
-        device = mx.cpu if self.device == "cpu" else mx.default_device()
-        with mx.stream(device):
+        with torch.inference_mode():
             if self.model is None:
                 started = monotonic()
-                print(f"Loading local Breeze checkpoint on {device}.", flush=True)
-                self.model = load(self.model_path)
-                print(f"Breeze checkpoint loaded in {monotonic() - started:.1f}s.", flush=True)
-            results = list(self.model.generate(
-                text=text, voice="S0", ref_audio=str(self.reference), ref_text=self.transcript,
-            ))
-            if not results:
-                raise RuntimeError("Breeze returned no audio.")
-            waveform = np.asarray(mx.concatenate([result.audio for result in results]))
+                print("Loading Chatterbox Turbo on CPU.", flush=True)
+                model = ChatterboxTurboTTS.from_pretrained(device="cpu")
+                print("Preparing the reference voice.", flush=True)
+                model.prepare_conditionals(str(self.reference))
+                self.model = model
+                print(f"Chatterbox ready in {monotonic() - started:.1f}s.", flush=True)
+            waveform = self.model.generate(text)
         output = io.BytesIO()
-        soundfile.write(output, waveform, results[0].sample_rate, format="WAV", subtype="PCM_16")
+        soundfile.write(output, waveform.cpu().numpy().T, self.model.sr,
+                        format="WAV", subtype="PCM_16")
         return output.getvalue()
 
 
@@ -124,7 +116,7 @@ def handler_for(config, synthesize):
                     started = monotonic()
                     print("Speech synthesis request started.", flush=True)
                     audio = synthesize(text.strip())
-                    print(f"Breeze synthesis completed in {monotonic() - started:.1f}s.", flush=True)
+                    print(f"Speech synthesis completed in {monotonic() - started:.1f}s.", flush=True)
                 if audio_format == "mp3":
                     audio = subprocess.run(
                         ["ffmpeg", "-nostdin", "-v", "error", "-f", "wav", "-i", "pipe:0",
@@ -133,7 +125,7 @@ def handler_for(config, synthesize):
                     ).stdout
             except Exception as error:
                 print(f"Speech generation failed ({type(error).__name__}).", file=sys.stderr)
-                return self.fail(500, "Speech generation failed. Check the local checkpoint, reference and runtime.")
+                return self.fail(500, "Speech generation failed. Check the Chatterbox runtime, model cache and reference audio.")
             self.send_body(200, "audio/mpeg" if audio_format == "mp3" else "audio/wav", audio)
 
     return SpeechHandler
@@ -142,36 +134,17 @@ def handler_for(config, synthesize):
 def serve(config_path):
     path = Path(config_path).expanduser().resolve()
     config = read_config(path)
-    for field in ("host", "token", "model", "voice", "reference_audio", "reference_transcript", "model_path"):
+    for field in ("host", "token", "model", "voice", "reference_audio"):
         if not isinstance(config.get(field), str) or not config[field].strip():
             raise SystemExit(f"Set {field} in the private server configuration.")
     port = config.get("port")
     if type(port) is not int or not 1 <= port <= 65535:
         raise SystemExit("Set port to an integer from 1 to 65535 in the private configuration.")
-    def local_path(field):
-        return (path.parent / Path(config[field]).expanduser()).resolve()
-
-    reference = local_path("reference_audio")
+    reference = (path.parent / Path(config["reference_audio"]).expanduser()).resolve()
     if not reference.is_file():
         raise SystemExit("The configured reference audio file is unavailable.")
-    try:
-        transcript = local_path("reference_transcript").read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError):
-        raise SystemExit("The configured UTF-8 reference transcript is unavailable.")
-    if not transcript:
-        raise SystemExit("The reference transcript is empty.")
-    model_path = local_path("model_path")
-    for required in ("config.json", "tokenizer.json", "audio_tokenizer/model.safetensors"):
-        if not (model_path / required).is_file():
-            raise SystemExit(f"The local Breeze checkpoint is missing {required}.")
-    if not any(model_path.glob("*.safetensors")):
-        raise SystemExit("The local Breeze checkpoint is missing its model weights.")
-    device = os.environ.get("TTS_DEVICE", "cpu" if platform.system() == "Linux" else "auto")
-    if device not in ("cpu", "auto"):
-        raise SystemExit("Set TTS_DEVICE to cpu or auto.")
-    backend = Breeze(model_path, reference, transcript, device)
-    with ThreadingHTTPServer((config["host"], port), handler_for(config, backend)) as server:
-        print(f"Speech server ready (MLX device: {device}).", flush=True)
+    with ThreadingHTTPServer((config["host"], port), handler_for(config, Chatterbox(reference))) as server:
+        print("Speech server ready (Chatterbox Turbo on CPU).", flush=True)
         server.serve_forever()
 
 
