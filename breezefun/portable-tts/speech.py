@@ -4,11 +4,13 @@ import argparse
 import hmac
 import io
 import json
+import os
 import platform
 import sys
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
+from time import monotonic
 from pathlib import Path
 
 
@@ -18,10 +20,11 @@ def read_config(path):
 
 
 class Breeze:
-    def __init__(self, model_path, reference, transcript):
+    def __init__(self, model_path, reference, transcript, device):
         self.model_path = model_path
         self.reference = reference
         self.transcript = transcript
+        self.device = device
         self.model = None
 
     def __call__(self, text):
@@ -30,10 +33,13 @@ class Breeze:
         import soundfile
         from mlx_audio.tts import load
 
-        device = mx.cpu if platform.system() == "Linux" else mx.default_device()
+        device = mx.cpu if self.device == "cpu" else mx.default_device()
         with mx.stream(device):
             if self.model is None:
+                started = monotonic()
+                print(f"Loading local Breeze checkpoint on {device}.", flush=True)
                 self.model = load(self.model_path)
+                print(f"Breeze checkpoint loaded in {monotonic() - started:.1f}s.", flush=True)
             results = list(self.model.generate(
                 text=text, voice="S0", ref_audio=str(self.reference), ref_text=self.transcript,
             ))
@@ -115,7 +121,10 @@ def handler_for(config, synthesize):
 
             try:
                 with synthesis_lock:
+                    started = monotonic()
+                    print("Speech synthesis request started.", flush=True)
                     audio = synthesize(text.strip())
+                    print(f"Breeze synthesis completed in {monotonic() - started:.1f}s.", flush=True)
                 if audio_format == "mp3":
                     audio = subprocess.run(
                         ["ffmpeg", "-nostdin", "-v", "error", "-f", "wav", "-i", "pipe:0",
@@ -157,9 +166,12 @@ def serve(config_path):
             raise SystemExit(f"The local Breeze checkpoint is missing {required}.")
     if not any(model_path.glob("*.safetensors")):
         raise SystemExit("The local Breeze checkpoint is missing its model weights.")
-    backend = Breeze(model_path, reference, transcript)
+    device = os.environ.get("TTS_DEVICE", "cpu" if platform.system() == "Linux" else "auto")
+    if device not in ("cpu", "auto"):
+        raise SystemExit("Set TTS_DEVICE to cpu or auto.")
+    backend = Breeze(model_path, reference, transcript, device)
     with ThreadingHTTPServer((config["host"], port), handler_for(config, backend)) as server:
-        print("Speech server ready.", flush=True)
+        print(f"Speech server ready (MLX device: {device}).", flush=True)
         server.serve_forever()
 
 

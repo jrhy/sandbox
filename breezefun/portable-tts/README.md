@@ -47,6 +47,15 @@ reach the service remotely, since the launcher serves plain HTTP.
 TTS_CONFIG=.private/server.json ./run-web.sh
 ```
 
+On the Mac, set `TTS_DEVICE=cpu` to force the CPU path. If you already have the
+breezefun companion environment installed, you can reuse it for this test:
+
+```sh
+TTS_DEVICE=cpu TTS_PYTHON=../companion/.venv/bin/python TTS_CONFIG=.private/server.json ./run-web.sh
+```
+
+For the Python 3.14 environment, run `./setup.sh` and omit `TTS_PYTHON`.
+
 Open the service root in your browser. Enter the access token and text,
 then generate, play, or download the WAV. Select **Remember token on this browser**
 to store a valid token in this site’s local storage. Uncheck it to remove the
@@ -58,7 +67,9 @@ In another shell, send a private text file to the service.
 python3 run-stream.py .private/client.json < .private/input.txt > .private/output.wav
 ```
 
-The first request loads the local model weights. The server runs one synthesis at a time. The CLI
+The first request loads the local model weights. Watch the terminal for model
+load and synthesis timings. The browser displays elapsed time while it waits
+for audio, which can take several minutes on CPU. The server runs one synthesis at a time. The CLI
 reads one UTF-8 request from stdin and writes binary audio to stdout.
 
 The OpenAI-style route is `POST /v1/audio/speech`. Set your client's base URL

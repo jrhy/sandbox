@@ -27,7 +27,7 @@ audio { width: 100%; margin: .75rem 0; }
     <label>Text <textarea id="text" rows="6" maxlength="4096" required></textarea></label>
     <button type="submit">Generate speech</button>
   </form>
-  <p id="status" role="status"></p>
+  <p><span id="status" role="status"></span> <span id="elapsed" aria-hidden="true"></span></p>
   <section id="result" aria-label="Generated speech" hidden>
     <audio controls></audio>
     <a download="speech.wav">Download WAV</a>
@@ -40,6 +40,7 @@ const remember = document.querySelector('#remember');
 const text = document.querySelector('#text');
 const button = document.querySelector('button');
 const status = document.querySelector('#status');
+const elapsed = document.querySelector('#elapsed');
 const result = document.querySelector('#result');
 const player = document.querySelector('audio');
 const download = document.querySelector('[download]');
@@ -79,7 +80,12 @@ form.addEventListener('submit', async event => {
   player.removeAttribute('src');
   player.load();
   if (audioUrl) URL.revokeObjectURL(audioUrl);
+  const started = performance.now();
   status.textContent = 'Generating speech…';
+  const timer = setInterval(() => {
+    const seconds = Math.floor((performance.now() - started) / 1000);
+    elapsed.textContent = `${seconds}s elapsed.`;
+  }, 1000);
   try {
     const headers = {Authorization: 'Bearer ' + token.value.trim()};
     const metadata = await fetch('/studio/config', {headers});
@@ -107,6 +113,8 @@ form.addEventListener('submit', async event => {
   } catch (error) {
     status.textContent = error.message;
   } finally {
+    clearInterval(timer);
+    elapsed.textContent = '';
     button.disabled = false;
   }
 });
