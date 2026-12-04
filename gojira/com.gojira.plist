@@ -2,7 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>com.gojira</string>
-  <key>ProgramArguments</key><array><string>HOME_PLACEHOLDER/go/bin/gojira</string><string>-repo</string><string>REPO_PLACEHOLDER</string></array>
+  <key>ProgramArguments</key><array><string>HOME_PLACEHOLDER/go/bin/gojira</string><string>-repo</string><string>REPO_PLACEHOLDER</string><string>-project</string><string>PROJECT_PLACEHOLDER</string><string>-pr-min</string><string>20000</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>/tmp/gojira.log</string>

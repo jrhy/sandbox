@@ -9,8 +9,9 @@ the last cached render in a few milliseconds and refreshes it in the background.
 
 The search box (and the URL path) accepts a key, a bare number, `#N` for a PR,
 or a pasted Jira/GitHub URL. A bare number means `PROJECT-N` when `-project`
-is set; `#N` always means a PR; and with `-pr-min 10000`, bare numbers of five
-or more digits are PRs too, since PR and issue numbers rarely share a magnitude.
+is set; `#N` always means a PR; and with `-pr-min 20000`, bare numbers from
+20000 up are PRs too, since PR and issue numbers rarely share a magnitude.
+Without `-project`, every bare number is a PR and `-pr-min` has no effect.
 Jira keys in PR titles and bodies link to the local Jira page, and PR URLs in
 Jira descriptions and comments link to the local PR page.
 
@@ -71,8 +72,11 @@ stack, and `gojira pprof` takes a 30-second CPU profile
 ## Install and run at login (macOS)
 
     go install .
-    sed -e "s|HOME_PLACEHOLDER|$HOME|" -e "s|REPO_PLACEHOLDER|owner/name|" com.gojira.plist > ~/Library/LaunchAgents/com.gojira.plist
-    launchctl load ~/Library/LaunchAgents/com.gojira.plist
+    sed -e "s|HOME_PLACEHOLDER|$HOME|" -e "s|REPO_PLACEHOLDER|owner/name|" -e "s|PROJECT_PLACEHOLDER|KEY|" com.gojira.plist > ~/Library/LaunchAgents/com.gojira.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gojira.plist
+
+After editing the installed plist, reload it with
+`launchctl bootout gui/$(id -u)/com.gojira` and the `bootstrap` line again.
 
 Flags: `-addr` (default `127.0.0.1:9393`), `-cache` (default
 `~/Library/Caches/gojira`), `-ttl` (default 30s, skip refetch when the cache
