@@ -194,7 +194,7 @@ func localizeHTML(s, base string) template.HTML {
 	s = secureAttachRe.ReplaceAllString(s, "/attachment/$1/x")
 	s = strings.ReplaceAll(s, `href="`+base+`/browse/`, `href="/`)
 	s = strings.ReplaceAll(s, `href="/browse/`, `href="/`)
-	s = ghPRURLRe.ReplaceAllString(s, "/gh/$1/$2/pull/$3")
+	s = ghPRHrefRe.ReplaceAllString(s, ghPRHrefLocal)
 	return template.HTML(s)
 }
 

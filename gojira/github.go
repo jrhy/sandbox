@@ -18,7 +18,18 @@ import (
 	"time"
 )
 
-var ghPRURLRe = regexp.MustCompile(`https?://github\.com/([^/\s"']+)/([^/\s"']+)/pull/(\d+)`)
+// gojira renders only a PR's main page. URLs that go deeper (/files, /commits,
+// a query or a #fragment) are left pointing at GitHub, because gojira has no
+// page to show for them.
+var (
+	// ghPRURLRe matches a whole string that is exactly a PR's main URL.
+	ghPRURLRe = regexp.MustCompile(`^https?://github\.com/([^/\s]+)/([^/\s]+)/pull/(\d+)/?$`)
+	// ghPRHrefRe matches an href attribute whose value is exactly a PR's main
+	// URL, so link text and deeper links are not rewritten.
+	ghPRHrefRe = regexp.MustCompile(`href="https?://github\.com/([^/"]+)/([^/"]+)/pull/(\d+)/?"`)
+)
+
+const ghPRHrefLocal = `href="/gh/$1/$2/pull/$3"`
 
 type githubClient struct {
 	token string
@@ -317,7 +328,7 @@ type ghComment struct {
 // localizeGitHubHTML rewrites links in GitHub-rendered HTML so that PRs and
 // Jira issues stay inside gojira.
 func localizeGitHubHTML(s, jiraBase string) template.HTML {
-	s = ghPRURLRe.ReplaceAllString(s, "/gh/$1/$2/pull/$3")
+	s = ghPRHrefRe.ReplaceAllString(s, ghPRHrefLocal)
 	if jiraBase != "" {
 		s = strings.ReplaceAll(s, `href="`+jiraBase+`/browse/`, `href="/`)
 	}

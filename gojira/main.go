@@ -141,10 +141,14 @@ func (s *server) index(w http.ResponseWriter, r *http.Request) {
 }
 
 // resolveQuery turns whatever was typed in the search box into a local path:
-// an issue key, a PR number, or a pasted Jira/GitHub URL.
+// an issue key, a PR number, or a pasted Jira/GitHub URL. A GitHub URL that
+// gojira cannot render is returned unchanged, so the search goes to GitHub.
 func (s *server) resolveQuery(q string) string {
 	if m := ghPRURLRe.FindStringSubmatch(q); m != nil {
 		return "/gh/" + m[1] + "/" + m[2] + "/pull/" + m[3]
+	}
+	if strings.HasPrefix(q, "https://github.com/") || strings.HasPrefix(q, "http://github.com/") {
+		return q
 	}
 	if i := strings.LastIndex(q, "/browse/"); i >= 0 {
 		q = q[i+len("/browse/"):]
