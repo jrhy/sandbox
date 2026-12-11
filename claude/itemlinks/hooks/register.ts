@@ -62,17 +62,27 @@ export const register: Register = on => {
     const sessionId = await $.session.id()
     // The sidecar starts first so nothing else in this hook can keep it from starting.
     void (async () => {
+      // Set once the sidecar reports its port: an exit before that is a failed start.
+      let bound = false
       const server = $.process.spawn({
-        // Absolute bun path and a stderr log: the session's PATH may lack Homebrew,
-        // and a sidecar that dies at startup otherwise leaves no trace. The log's
-        // folder is created first: it is gitignored, so a fresh checkout lacks it,
-        // and a redirect into a missing folder fails before bun ever runs.
-        argv: ['/bin/sh', '-c', `mkdir -p "$(dirname "$1")" && exec /opt/homebrew/bin/bun "$0" "$2" 2>>"$1"`,
+        // bun is resolved at runtime because no single path is reliable: the
+        // session's PATH may lack Homebrew, and bun's install location has moved
+        // between the bun installer (~/.bun/bin), Apple-silicon Homebrew
+        // (/opt/homebrew/bin) and Intel Homebrew (/usr/local/bin). PATH wins, then
+        // those three in that order. When none has bun, the script says so in the
+        // log and exits non-zero rather than failing silently at exec. stderr is
+        // appended to the log so a sidecar that dies at startup leaves a trace.
+        // The log's folder is created first: it is gitignored, so a fresh checkout
+        // lacks it, and a redirect into a missing folder fails before bun ever runs.
+        argv: ['/bin/sh', '-c', `mkdir -p "$(dirname "$1")" || exit 1; for b in "$(command -v bun)" "$HOME/.bun/bin/bun" /opt/homebrew/bin/bun /usr/local/bin/bun; do [ -n "$b" ] && [ -x "$b" ] && exec "$b" "$0" "$2" 2>>"$1"; done; echo "itemlinks: bun not found (tried PATH, ~/.bun/bin, /opt/homebrew/bin, /usr/local/bin); brew install bun" >>"$1"; exit 127`,
           `${$.plugin.root}/sidecar/server.ts`, `${$.plugin.root}/data/sidecar.log`, sessionId],
       })
       for await (const { text } of server) {
-        const bound = /^PORT (\d+)/m.exec(text)
-        if (bound?.[1]) base = `http://127.0.0.1:${bound[1]}`
+        const port = /^PORT (\d+)/m.exec(text)
+        if (port?.[1]) {
+          base = `http://127.0.0.1:${port[1]}`
+          bound = true
+        }
         const minted = /^TOKEN (\S+)/m.exec(text)
         if (minted?.[1]) {
           token = minted[1]
@@ -80,7 +90,9 @@ export const register: Register = on => {
         }
         $.ui.log(text.replace(/^TOKEN \S+$/m, 'TOKEN <redacted>'), { to: 'debug' })
       }
-      $.ui.toast(`itemlinks: sidecar exited; see ${$.plugin.root}/data/sidecar.log`)
+      $.ui.toast(bound
+        ? `itemlinks: sidecar exited; see ${$.plugin.root}/data/sidecar.log`
+        : `itemlinks: sidecar never started; see ${$.plugin.root}/data/sidecar.log`)
     })().catch(err => $.ui.toast(`itemlinks: sidecar failed to start: ${err}`))
     // A hot reload re-runs this hook while the command is still registered.
     await $.command.register({ name: 'itemlinks', description: 'Show the itemlinks browser URL' }).catch(() => {})
