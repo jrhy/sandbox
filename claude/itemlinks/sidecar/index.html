@@ -33,37 +33,16 @@ details.think summary{cursor:pointer}
 #follow{position:fixed;right:16px;bottom:110px;font-size:13px;padding:6px 10px;border-radius:16px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
 </style></head><body><main id="log"></main><div id="card"></div><button id="follow"></button>
 <div id="composer"><div id="status"></div><form><textarea placeholder="Prompt the session (⌘↩ to send)"></textarea><div><button type="submit">Send</button><br><small id="sendState"></small></div></form></div>
-<script>
-// A definition is an ID that leads a line or list item, e.g. "**F3:**", "- R2.", "P1 -".
-const ID = '[A-Z]{1,3}\\d+(?:\\.\\d+)?'
-const DEF = new RegExp(`^\\s*(?:[-*]\\s+|\\d+\\.\\s+)?\\**(${ID})\\**\\s*[:.)\\-–]`, 'gm')
-const defs = {}   // id -> [{rowIdx, text}]
+<script type="module">
+// The inference lives in items.js so the sidecar's /items routes serve the same rules.
+import { ID, createItemIndex } from '/items.js'
+const ix = createItemIndex()
+const defs = ix.defs
+const index = ix.index
+const versionsUpTo = ix.versionsUpTo
+const olderGenerations = ix.olderGenerations
 const rows = []
 const log = document.getElementById('log'), card = document.getElementById('card')
-
-// G1: an ID reused for a new topic starts a new generation of its prefix, so a
-// mention resolves to its own list rather than to every list that used the ID.
-const REFINED = /\b(refin|clarif|extend|updat|revis|amend)/i
-const genStarts = {}  // prefix -> row indexes where a new generation begins
-const prefixOf = id => id.match(/^[A-Z]+/)[0]
-const genAt = (prefix, i) => (genStarts[prefix] || []).filter(r => r <= i).length
-function index(row, i) {
-  if (row.role === 'tool') return
-  const found = []
-  for (const line of row.text.split('\n')) {
-    DEF.lastIndex = 0
-    const m = DEF.exec(line)
-    if (m) found.push({ id: m[1], text: line.trim() })
-  }
-  // G1a: a fresh "X1" (not marked as a refinement) restarts X's numbering.
-  for (const { id, text } of found) {
-    const prefix = prefixOf(id)
-    const isRestart = id === prefix + '1' && !REFINED.test(text)
-    const hasEarlier = Object.keys(defs).some(k => prefixOf(k) === prefix && defs[k].some(d => d.rowIdx < i))
-    if (isRestart && hasEarlier && !(genStarts[prefix] || []).includes(i)) (genStarts[prefix] ??= []).push(i)
-  }
-  for (const { id, text } of found) (defs[id] ??= []).push({ rowIdx: i, text, gen: genAt(prefixOf(id), i) })
-}
 function linkify(html, i) {
   const known = Object.keys(defs)
   if (!known.length) return html
@@ -82,25 +61,6 @@ function linkify(html, i) {
     }
   }
   walk(tpl.content); return tpl.innerHTML
-}
-// Latest version of an ID at or before the row that mentions it.
-// G1b/G1c: versions of an ID within the generation current at row i.
-const versionsUpTo = (id, i) => {
-  const gen = genAt(prefixOf(id), i)
-  // A restated definition (a recap repeating the item) adds nothing to the hover.
-  const seen = new Set()
-  return (defs[id] || []).filter(d => {
-    if (d.rowIdx > i || d.gen !== gen) return false
-    const key = normalize(d.text)
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}
-const normalize = text => text.replace(/[*_`]/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
-const olderGenerations = (id, i) => {
-  const gen = genAt(prefixOf(id), i)
-  return new Set((defs[id] || []).filter(d => d.rowIdx <= i && d.gen < gen).map(d => d.gen)).size
 }
 
 const TOOL_SPIN = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏']

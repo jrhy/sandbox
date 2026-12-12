@@ -1,8 +1,9 @@
 // Local mirror of the transcript for the itemlinks browser view.
 // Rows arrive from the mod over POST /rows; browsers read /rows and follow /events (SSE).
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { createItemIndex } from './items.js'
 
 const sessionId = process.argv[2] ?? 'default'
 const dataDir = join(dirname(import.meta.path), '..', 'data')
@@ -23,6 +24,18 @@ for (const row of backfill()) if (!rows.some(r => r.uuid === row.uuid)) {
   appendFileSync(log, JSON.stringify(row) + '\n')
 }
 rows.sort((a, b) => a.at - b.at)
+
+// The page's item inference, server-side: the same rules feed GET /items.
+const ix = createItemIndex()
+rows.forEach((r, i) => ix.index(r, i))
+const itemBody = (id: string) => ({
+  prefix: id.match(/^[A-Z]+/)![0],
+  versions: ix.all(id).map(v => ({
+    row: v.rowIdx, gen: v.gen,
+    role: rows[v.rowIdx]?.role, at: rows[v.rowIdx]?.at,
+    text: v.text,
+  })),
+})
 
 // Rows the session kept before this sidecar saw them, read from Claude Code's own
 // transcript. Mirrors the mod's filter: typed prompts and the model's prose only.
@@ -66,7 +79,11 @@ let lastStatus: unknown = {}
 // cannot be set (EventSource). Only the page shell and its library are open.
 const hasToken = (req: Request) =>
   req.headers.get('authorization') === `Bearer ${token}` || new URL(req.url).searchParams.get('t') === token
-const OPEN_PATHS = new Set(['/', '/vendor/marked.min.js'])
+const OPEN_PATHS = new Set(['/', '/vendor/marked.min.js', '/items.js'])
+const itemsPath = join(dirname(import.meta.path), 'items.js')
+// Literal search keeps q verbatim; ?re=1 opts into a caller-supplied regex.
+const escapeRx = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const safeRegex = (q: string): RegExp | null => { try { return new RegExp(q, 'i') } catch { return null } }
 const listeners = new Set<ReadableStreamDefaultController>()
 // Read per request so page edits show on refresh without restarting the sidecar.
 const pagePath = join(dirname(import.meta.path), 'index.html')
@@ -77,6 +94,12 @@ function broadcast(event: string, data: unknown) {
   const frame = new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
   for (const c of listeners) try { c.enqueue(frame) } catch { listeners.delete(c) }
 }
+// SSE heartbeat: a comment frame every 25s keeps idle connections (and any
+// middlebox) alive; EventSource ignores comments, so the page never sees it.
+setInterval(() => {
+  const frame = new TextEncoder().encode(': ping\n\n')
+  for (const c of listeners) try { c.enqueue(frame) } catch { listeners.delete(c) }
+}, 25_000)
 
 const handler = {
   // The OS picks a free port, so concurrent sessions never collide.
@@ -89,12 +112,62 @@ const handler = {
     if (!OPEN_PATHS.has(pathname) && !hasToken(req)) return new Response('forbidden', { status: 403 })
     if (pathname === '/') return new Response(readFileSync(pagePath, 'utf8'), { headers: { 'content-type': 'text/html' } })
     if (pathname === '/vendor/marked.min.js') return new Response(readFileSync(markedPath), { headers: { 'content-type': 'text/javascript' } })
-    if (pathname === '/rows' && req.method === 'GET') return Response.json(rows)
+    // The shared inference module, served to the page; it holds no secrets.
+    if (pathname === '/items.js') return new Response(readFileSync(itemsPath, 'utf-8'), { headers: { 'content-type': 'text/javascript' } })
+    // ?since=<ms> makes /rows incremental: only rows newer than the cursor.
+    if (pathname === '/rows' && req.method === 'GET') {
+      const since = Number(new URL(req.url).searchParams.get('since') ?? 0)
+      return Response.json(since ? rows.filter(r => r.at > since) : rows)
+    }
+    // The whole transcript as readable markdown; tool rows stay one-line summaries.
+    if (pathname === '/text' && req.method === 'GET') {
+      const body = rows.map(r =>
+        r.tool ? `[tool] ${r.tool.tool} ${JSON.stringify(r.tool.fields)} (${r.tool.state})`
+               : `## ${r.role} · ${new Date(r.at).toISOString()}\n\n${r.text}`
+      ).join('\n\n')
+      return new Response(body, { headers: { 'content-type': 'text/markdown; charset=utf-8' } })
+    }
+    // Server-side grep so an agent answers "what is F118" in one small response.
+    // Matches carry a context window; hit is the match's index inside it.
+    if (pathname === '/search' && req.method === 'GET') {
+      const url = new URL(req.url)
+      const q = url.searchParams.get('q') ?? ''
+      if (!q.trim()) return new Response('missing q', { status: 400 })
+      const rx = url.searchParams.get('re') === '1' ? safeRegex(q) : new RegExp(escapeRx(q), 'i')
+      if (!rx) return new Response('bad pattern', { status: 400 })
+      const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 20) || 20, 1), 100)
+      const context = Math.min(Math.max(Number(url.searchParams.get('context') ?? 2) || 2, 0), 20)
+      const out: unknown[] = []
+      for (let i = 0; i < rows.length && out.length < limit; i++) {
+        const r = rows[i]
+        const hay = r.text || `${r.tool?.tool ?? ''} ${JSON.stringify(r.tool?.fields ?? {})}`
+        if (!rx.test(hay)) continue
+        const start = Math.max(0, i - context)
+        out.push({
+          i, role: r.role, at: r.at, hit: i - start,
+          context: rows.slice(start, i + context + 1)
+            .map(x => ({ role: x.role, text: x.text, tool: x.tool?.tool })),
+        })
+      }
+      return Response.json({ q, rows: rows.length, matches: out })
+    }
+    // Structured item lookup: definitions and refinements as data, not grep.
+    if (pathname === '/items' && req.method === 'GET') {
+      const byId: Record<string, unknown> = {}
+      for (const id of ix.ids()) byId[id] = itemBody(id)
+      return Response.json({ items: ix.ids().length, byId })
+    }
+    const item = pathname.match(/^\/items\/([A-Z]{1,3}\d+(?:\.\d+)?)$/)
+    if (item) {
+      if (!ix.all(item[1]).length) return new Response('unknown item', { status: 404 })
+      return Response.json({ id: item[1], ...itemBody(item[1]) })
+    }
     if (pathname === '/rows' && req.method === 'POST') {
       const row = (await req.json()) as Row
       if (rows.some(r => r.uuid === row.uuid)) return new Response('dup')
       rows.push(row)
       appendFileSync(log, JSON.stringify(row) + '\n')
+      ix.index(row, rows.length - 1)
       broadcast('row', row)
       return new Response('ok')
     }
@@ -144,7 +217,13 @@ const handler = {
   },
 }
 
-const port = Bun.serve(handler).port
+// idleTimeout: 0 — the 10s default would drop idle SSE listeners; the browser
+// hides that behind EventSource retries, but curl -N consumers just die.
+const port = Bun.serve({ ...handler, idleTimeout: 0 }).port
+// A local agent finds the port and token by reading these beside the mirror.
+// Stale files can outlive a session; connect-refused means "look for another".
+writeFileSync(join(dataDir, `${sessionId}.port`), String(port))
+writeFileSync(join(dataDir, `${sessionId}.token`), token, { mode: 0o600 })
 console.log(`PORT ${port}`)
 console.log(`TOKEN ${token}`)
 console.log(`itemlinks sidecar on http://127.0.0.1:${port}, ${rows.length} rows`)
