@@ -70,7 +70,10 @@ func init() {
     --home-clone      copy-on-write clone an existing file or directory into the throwaway home
                       (repeatable); writes to clones stay in the sandbox and vanish at exit
     --env-allow        pass through named environment variables from the parent (comma-separated, repeatable);
-                       all others are withheld; the child gets OS defaults for PATH, LANG, TERM`,
+                       all others are withheld; the child gets OS defaults for PATH, LANG, TERM
+
+    Open Directory account lookups are blocked by default. Programs that require
+    a username may fail. Numeric IDs and names in accessible paths remain visible.`,
 		"Run a command under a macOS sandbox profile (mktemp shim included)",
 		func(a []string) int {
 			opts, cmdArgs, err := parseSandboxExecArgs(a)
@@ -509,7 +512,14 @@ func buildSandboxProfileWithOptions(baseDir, baseDirReal, userHome, tmpDir, path
 	buf.WriteString("(deny default)\n\n")
 	buf.WriteString("(allow process*)\n")
 	buf.WriteString("(allow sysctl-read)\n")
-	buf.WriteString("(allow mach-lookup)\n\n")
+	buf.WriteString("(allow mach-lookup)\n")
+	// Prevent account lookups through libc and the Open Directory API.
+	buf.WriteString(`(deny mach-lookup
+    (global-name "com.apple.system.opendirectoryd.libinfo")
+    (global-name "com.apple.system.DirectoryService.libinfo_v1")
+    (global-name "com.apple.system.opendirectoryd.api"))
+
+`)
 	if opts.AllowGPU {
 		// Apple's intelligenceplatformd and GPU task profiles allow these
 		// clients. AGX opens the Apple Silicon GPU; IOSurface is also required

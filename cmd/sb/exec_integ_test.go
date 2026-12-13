@@ -20,6 +20,23 @@ import (
 	"time"
 )
 
+func TestExecLong_AccountLookups(t *testing.T) {
+	requireLongTest(t)
+	// Check the tools still run and the UID is unchanged before checking
+	// that neither libc nor a direct directory query can resolve the user.
+	code, _, err := runSandboxExecTest(t.TempDir(), []string{"/bin/sh", "-c", `
+		uid=$(/usr/bin/id -u) || exit 1
+		[ "$uid" = "$1" ] || exit 2
+		[ "$(/usr/bin/whoami)" = "$uid" ] || exit 3
+		if /usr/bin/id -F; then exit 4; fi
+		[ -z "$(/usr/bin/dscacheutil -q user -a uid "$uid")" ] || exit 5
+		if /usr/bin/dscl . -read "/Users/$2" RealName; then exit 6; fi
+	`, "sh", strconv.Itoa(os.Getuid()), filepath.Base(userHomeForTests(t))}, nil)
+	if err != nil || code != 0 {
+		t.Fatalf("sandbox account checks failed (exit %d, err %v)", code, err)
+	}
+}
+
 // Long tests execute commands under sandbox-exec and are skipped by `go test -short`.
 func TestExecLong_GPU(t *testing.T) {
 	requireLongTest(t)
