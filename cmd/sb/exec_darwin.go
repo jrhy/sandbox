@@ -327,7 +327,7 @@ func runSandboxExecWithOptions(baseDir string, args []string, envOverride map[st
 			return exitError, fmt.Errorf("home: %w", err)
 		}
 		if len(opts.HomeClone) > 0 {
-			if err := seedHomeClones(homeDir, userHome, baseDir, opts.HomeClone); err != nil {
+			if err := seedHomeClones(homeDir, tmpDir, userHome, baseDir, opts.HomeClone); err != nil {
 				return exitError, fmt.Errorf("--home-clone: %w", err)
 			}
 		}
@@ -908,7 +908,7 @@ func isUsersPath(p string) bool {
 // read-write and which is deleted at exit. Sources are APFS clonefile'd onto
 // the same volume and copied normally across volumes; either way the child's
 // writes to a clone never reach the original.
-func seedHomeClones(homeDir, userHome, baseDir string, specs []string) error {
+func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) error {
 	// Clone sources are symlink-resolved, so home comparisons must resolve too.
 	if real, err := filepath.EvalSymlinks(userHome); err == nil {
 		userHome = real
@@ -919,7 +919,16 @@ func seedHomeClones(homeDir, userHome, baseDir string, specs []string) error {
 			return err
 		}
 		src := resolved[len(resolved)-1]
+		if src == "/" {
+			return fmt.Errorf("cannot clone the filesystem root: %s", spec)
+		}
+		if pathWithin(src, tmpDir) {
+			return fmt.Errorf("source is inside the sandbox tmp dir: %s", spec)
+		}
 		dst, mergeHome := cloneDest(src, homeDir, userHome)
+		if pathWithin(dst, src) {
+			return fmt.Errorf("destination would land inside the source: %s", spec)
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 			return fmt.Errorf("%s: %w", spec, err)
 		}
@@ -960,6 +969,25 @@ func cloneDest(src, homeDir, userHome string) (dst string, mergeHome bool) {
 		}
 	}
 	return filepath.Join(homeDir, strings.TrimPrefix(src, "/")), false
+}
+
+// pathWithin reports whether p equals or lives under dir. Both sides are
+// cleaned and symlink-resolved before comparing, so /var vs /private/var
+// spellings of the same directory don't slip past the check.
+func pathWithin(p, dir string) bool {
+	cleanP := filepath.Clean(p)
+	cleanDir := filepath.Clean(dir)
+	if real, err := filepath.EvalSymlinks(cleanP); err == nil {
+		cleanP = real
+	}
+	if real, err := filepath.EvalSymlinks(cleanDir); err == nil {
+		cleanDir = real
+	}
+	if cleanP == cleanDir {
+		return true
+	}
+	_, ok := strings.CutPrefix(cleanP, cleanDir+string(filepath.Separator))
+	return ok
 }
 
 func sameDevice(a, b string) bool {

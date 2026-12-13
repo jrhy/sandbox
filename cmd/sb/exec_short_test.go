@@ -1005,7 +1005,7 @@ func TestSeedHomeClones(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := seedHomeClones(overlayHome, realHome, baseDir, []string{configPath, dataDir, outsideFile}); err != nil {
+	if err := seedHomeClones(overlayHome, t.TempDir(), realHome, baseDir, []string{configPath, dataDir, outsideFile}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1037,7 +1037,7 @@ func TestSeedHomeClones(t *testing.T) {
 
 	// Re-cloning replaces an existing destination directory instead of
 	// nesting inside it.
-	if err := seedHomeClones(overlayHome, realHome, baseDir, []string{dataDir}); err != nil {
+	if err := seedHomeClones(overlayHome, t.TempDir(), realHome, baseDir, []string{dataDir}); err != nil {
 		t.Fatal(err)
 	}
 	readAt(filepath.Join(overlayHome, "data", "nested", "f"), "data\n")
@@ -1045,7 +1045,7 @@ func TestSeedHomeClones(t *testing.T) {
 		t.Fatalf("stale clone content survived re-clone: %v", err)
 	}
 
-	if err := seedHomeClones(overlayHome, realHome, baseDir, []string{filepath.Join(realHome, "missing")}); err == nil {
+	if err := seedHomeClones(overlayHome, t.TempDir(), realHome, baseDir, []string{filepath.Join(realHome, "missing")}); err == nil {
 		t.Fatal("expected error for missing spec")
 	}
 }
@@ -1067,7 +1067,7 @@ func TestSeedHomeClonesMergeHome(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := seedHomeClones(overlayHome, realHome, t.TempDir(), []string{realHome}); err != nil {
+	if err := seedHomeClones(overlayHome, t.TempDir(), realHome, t.TempDir(), []string{realHome}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1082,5 +1082,119 @@ func TestSeedHomeClonesMergeHome(t *testing.T) {
 	got, err = os.ReadFile(filepath.Join(overlayHome, "keep"))
 	if err != nil || string(got) != "keep\n" {
 		t.Fatalf("pre-existing overlay content lost: got %q err %v", got, err)
+	}
+}
+
+func TestSeedHomeClonesRejections(t *testing.T) {
+	t.Parallel()
+	realHome := t.TempDir()
+	baseDir := t.TempDir()
+	tmpDir := t.TempDir()
+	overlayHome := filepath.Join(tmpDir, "sandbox-home.x")
+	if err := os.MkdirAll(overlayHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	insideDir := filepath.Join(tmpDir, "seed")
+	if err := os.MkdirAll(insideDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	insideReal, err := filepath.EvalSymlinks(insideDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type rejectionCase struct {
+		name    string
+		spec    string
+		wantErr string
+	}
+	testCases := []rejectionCase{
+		{name: "tmpDir itself", spec: tmpDir, wantErr: "sandbox tmp dir"},
+		{name: "under tmpDir", spec: insideDir, wantErr: "sandbox tmp dir"},
+		{name: "filesystem root", spec: "/", wantErr: "filesystem root"},
+	}
+	linkPath := filepath.Join(t.TempDir(), "link-to-seed")
+	if err := os.Symlink(insideReal, linkPath); err == nil {
+		testCases = append(testCases, rejectionCase{
+			name: "symlink into tmpDir", spec: linkPath, wantErr: "sandbox tmp dir",
+		})
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := seedHomeClones(overlayHome, tmpDir, realHome, baseDir, []string{tc.spec})
+			if err == nil {
+				t.Fatalf("spec %q: expected error", tc.spec)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("spec %q: got %v; want error containing %q", tc.spec, err, tc.wantErr)
+			}
+		})
+	}
+
+	// A source outside the tmp dir still root-mirrors normally.
+	outsideFile := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(outsideFile, []byte("127.0.0.1 localhost\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outsideReal, err := filepath.EvalSymlinks(outsideFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedHomeClones(overlayHome, tmpDir, realHome, baseDir, []string{outsideFile}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(overlayHome, strings.TrimPrefix(outsideReal, "/")))
+	if err != nil {
+		t.Fatalf("root-mirror clone missing: %v", err)
+	}
+	if string(got) != "127.0.0.1 localhost\n" {
+		t.Fatalf("root-mirror clone content: got %q", got)
+	}
+}
+
+func TestPathWithin(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCases := []struct {
+		name string
+		p    string
+		dir  string
+		want bool
+	}{
+		{name: "equal", p: dir, dir: dir, want: true},
+		{name: "nested", p: sub, dir: dir, want: true},
+		{name: "cleaned path", p: filepath.Join(dir, ".", "sub", "..", "sub"), dir: dir, want: true},
+		{name: "resolved dir", p: sub, dir: realDir, want: true},
+		{name: "unrelated", p: sub, dir: t.TempDir(), want: false},
+		{name: "prefix-only match", p: dir + "-other", dir: dir, want: false},
+	}
+	linkParent := t.TempDir()
+	linkPath := filepath.Join(linkParent, "link")
+	if err := os.Symlink(sub, linkPath); err == nil {
+		testCases = append(testCases, struct {
+			name string
+			p    string
+			dir  string
+			want bool
+		}{name: "symlink under dir", p: linkPath, dir: dir, want: true})
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pathWithin(tc.p, tc.dir); got != tc.want {
+				t.Fatalf("pathWithin(%q, %q) = %v; want %v", tc.p, tc.dir, got, tc.want)
+			}
+		})
 	}
 }
