@@ -5,7 +5,8 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createItemIndex } from './items.js'
 
-const sessionId = process.argv[2] ?? 'default'
+// sessionId becomes part of file paths, so keep it to safe filename chars.
+const sessionId = (process.argv[2] ?? 'default').replace(/[^A-Za-z0-9._-]/g, '_') || 'default'
 const dataDir = join(dirname(import.meta.path), '..', 'data')
 // One mirror per session, so two sessions never mix rows.
 const log = join(dataDir, `${sessionId}.jsonl`)
