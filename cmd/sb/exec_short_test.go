@@ -103,6 +103,32 @@ func TestExecShort_ParseSandboxExecArgs(t *testing.T) {
 			wantErr: "missing value for --home",
 		},
 		{
+			name:     "home clone, both forms, repeatable",
+			args:     []string{"--home-clone", "~/.codex", "--home-clone=/etc/hosts", "/bin/echo"},
+			wantOpts: sandboxProfileOptions{HomeClone: []string{"~/.codex", "/etc/hosts"}},
+			wantCmd:  []string{"/bin/echo"},
+		},
+		{
+			name:    "home clone missing value",
+			args:    []string{"--home-clone"},
+			wantErr: "missing value for --home-clone",
+		},
+		{
+			name:    "home clone empty value",
+			args:    []string{"--home-clone=", "/bin/echo"},
+			wantErr: "missing value for --home-clone",
+		},
+		{
+			name:    "home clone conflicts with home",
+			args:    []string{"--home", "/h", "--home-clone", "/etc/hosts", "/bin/echo"},
+			wantErr: "--home-clone cannot be combined with --home",
+		},
+		{
+			name:    "home clone conflicts with home, reversed",
+			args:    []string{"--home-clone", "/etc/hosts", "--home=/h", "/bin/echo"},
+			wantErr: "--home-clone cannot be combined with --home",
+		},
+		{
 			name:    "allow read missing value",
 			args:    []string{"--allow-read"},
 			wantErr: "missing value for --allow-read",
@@ -111,6 +137,27 @@ func TestExecShort_ParseSandboxExecArgs(t *testing.T) {
 			name:    "allow write empty value",
 			args:    []string{"--allow-write=", "/bin/echo"},
 			wantErr: "missing value for --allow-write",
+		},
+		{
+			name:     "env allow, both forms, repeatable",
+			args:     []string{"--env-allow", "FOO,FOO_API_KEY", "--env-allow=BAR", "/bin/echo"},
+			wantOpts: sandboxProfileOptions{EnvAllow: []string{"FOO", "FOO_API_KEY", "BAR"}},
+			wantCmd:  []string{"/bin/echo"},
+		},
+		{
+			name:    "env allow missing value",
+			args:    []string{"--env-allow"},
+			wantErr: "missing value for --env-allow",
+		},
+		{
+			name:    "env allow empty value",
+			args:    []string{"--env-allow=", "/bin/echo"},
+			wantErr: "missing value for --env-allow",
+		},
+		{
+			name:    "env allow invalid name",
+			args:    []string{"--env-allow=BAD-NAME", "/bin/echo"},
+			wantErr: `invalid --env-allow name "BAD-NAME"`,
 		},
 		{
 			name:    "help",
@@ -416,6 +463,40 @@ func TestExecShort_ParseLocalhostAllowPorts(t *testing.T) {
 	want := []int{5432, 6379}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected ports: got=%v want=%v", got, want)
+	}
+}
+
+func TestExecShort_ParseEnvAllowNames(t *testing.T) {
+	t.Parallel()
+	names, err := parseEnvAllowNames("FOO, foo_api_key,FOO,,BAR_2")
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if !reflect.DeepEqual(names, []string{"FOO", "foo_api_key", "BAR_2"}) {
+		t.Fatalf("unexpected names: %v", names)
+	}
+	for _, bad := range []string{"", ",", " ", "9FOO", "FOO-BAR", "FOO BAR", "FOO=bar"} {
+		if _, err := parseEnvAllowNames(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+}
+
+func TestExecShort_ExecBaseEnv(t *testing.T) {
+	t.Setenv("SB_TEST_ALLOWED_VAR", "value")
+	base := execBaseEnv(nil)
+	if _, ok := base["SB_TEST_ALLOWED_VAR"]; ok {
+		t.Fatalf("parent variable leaked into sanitized base env")
+	}
+	if base["PATH"] != "/usr/bin:/bin:/usr/sbin:/sbin" {
+		t.Fatalf("unexpected default PATH: %q", base["PATH"])
+	}
+	if base["LANG"] != "en_US.UTF-8" || base["TERM"] != "xterm-256color" {
+		t.Fatalf("unexpected defaults: LANG=%q TERM=%q", base["LANG"], base["TERM"])
+	}
+	base = execBaseEnv([]string{"SB_TEST_ALLOWED_VAR"})
+	if base["SB_TEST_ALLOWED_VAR"] != "value" {
+		t.Fatalf("--env-allow passthrough failed: %q", base["SB_TEST_ALLOWED_VAR"])
 	}
 }
 
@@ -889,5 +970,117 @@ func TestExecShort_ResolveAllowPaths(t *testing.T) {
 	}
 	if _, err := resolveAllowPaths(dir, []string{"missing"}); err == nil {
 		t.Fatal("expected error for nonexistent path")
+	}
+}
+
+func TestSeedHomeClones(t *testing.T) {
+	t.Parallel()
+	realHome := t.TempDir()
+	overlayHome := t.TempDir()
+	baseDir := t.TempDir()
+
+	configDir := filepath.Join(realHome, ".codex")
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(configDir, "config.toml")
+	if err := os.WriteFile(configPath, []byte("model = \"original\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(realHome, "data")
+	if err := os.MkdirAll(filepath.Join(dataDir, "nested"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "nested", "f"), []byte("data\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A source outside the real home mirrors from the filesystem root.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "hosts")
+	if err := os.WriteFile(outsideFile, []byte("127.0.0.1 localhost\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outsideReal, err := filepath.EvalSymlinks(outsideFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := seedHomeClones(overlayHome, realHome, baseDir, []string{configPath, dataDir, outsideFile}); err != nil {
+		t.Fatal(err)
+	}
+
+	readAt := func(path, want string) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if string(got) != want {
+			t.Fatalf("%s: got %q want %q", path, got, want)
+		}
+	}
+	readAt(filepath.Join(overlayHome, ".codex", "config.toml"), "model = \"original\"\n")
+	readAt(filepath.Join(overlayHome, "data", "nested", "f"), "data\n")
+	readAt(filepath.Join(overlayHome, strings.TrimPrefix(outsideReal, "/")), "127.0.0.1 localhost\n")
+
+	// Writes to clones stay in the overlay and never reach the originals.
+	if err := os.WriteFile(filepath.Join(overlayHome, ".codex", "config.toml"), []byte("modified\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(overlayHome, "data", "fresh"), []byte("new\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	readAt(configPath, "model = \"original\"\n")
+	if _, err := os.Stat(filepath.Join(realHome, "data", "fresh")); !os.IsNotExist(err) {
+		t.Fatalf("new file leaked into the real home: %v", err)
+	}
+
+	// Re-cloning replaces an existing destination directory instead of
+	// nesting inside it.
+	if err := seedHomeClones(overlayHome, realHome, baseDir, []string{dataDir}); err != nil {
+		t.Fatal(err)
+	}
+	readAt(filepath.Join(overlayHome, "data", "nested", "f"), "data\n")
+	if _, err := os.Stat(filepath.Join(overlayHome, "data", "fresh")); !os.IsNotExist(err) {
+		t.Fatalf("stale clone content survived re-clone: %v", err)
+	}
+
+	if err := seedHomeClones(overlayHome, realHome, baseDir, []string{filepath.Join(realHome, "missing")}); err == nil {
+		t.Fatal("expected error for missing spec")
+	}
+}
+
+func TestSeedHomeClonesMergeHome(t *testing.T) {
+	t.Parallel()
+	realHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(realHome, ".profile"), []byte("export A=1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realHome, "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, "sub", "x"), []byte("x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	overlayHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(overlayHome, "keep"), []byte("keep\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := seedHomeClones(overlayHome, realHome, t.TempDir(), []string{realHome}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(overlayHome, ".profile"))
+	if err != nil || string(got) != "export A=1\n" {
+		t.Fatalf("merge of .profile: got %q err %v", got, err)
+	}
+	got, err = os.ReadFile(filepath.Join(overlayHome, "sub", "x"))
+	if err != nil || string(got) != "x\n" {
+		t.Fatalf("merge of sub/x: got %q err %v", got, err)
+	}
+	got, err = os.ReadFile(filepath.Join(overlayHome, "keep"))
+	if err != nil || string(got) != "keep\n" {
+		t.Fatalf("pre-existing overlay content lost: got %q err %v", got, err)
 	}
 }
