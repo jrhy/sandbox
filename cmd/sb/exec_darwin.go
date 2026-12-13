@@ -39,13 +39,21 @@ type sandboxProfileOptions struct {
 	// HomeDir, when set, is used as HOME inside the sandbox (read-write)
 	// instead of a fresh temp dir, so caches under ~ survive between runs.
 	HomeDir string
+	// HomeClone seeds the throwaway home with copy-on-write clones of the
+	// named files or directories (APFS clonefile where possible). The
+	// clones live in the sandbox-private home and are deleted at exit, so
+	// writes never reach the originals. Cannot be combined with HomeDir.
+	HomeClone []string
+	// EnvAllow names parent environment variables to pass through to the
+	// child. Without it the child env is sanitized to OS defaults.
+	EnvAllow []string
 }
 
 const localhostNoProxyValue = "localhost,127.0.0.1,::1"
 
 func init() {
 	funcs["exec"] = subcommand{
-		`[--minimal-fs] [--gpu] [--no-user] [--allow-read path]... [--allow-write path]... [--home dir]
+		`[--minimal-fs] [--gpu] [--no-user] [--allow-read path]... [--allow-write path]... [--home dir] [--home-clone path]... [--env-allow name[,name...]]...
    [--network | [--http-allow host-glob[,host-glob...]] [--localhost-allow port[,port...]] [--localhost-listen-allow port[,port...]]]
      <command> [args...]
     --minimal-fs       restrict access to cwd plus temp dirs, with minimal system/runtime reads (tuned for Go)
@@ -58,7 +66,11 @@ func init() {
     --no-user          deny ALL access under /Users; no cwd access; PATH entries under /Users are removed
     --allow-read       allow reading an existing file or directory tree (repeatable)
     --allow-write      allow reading and writing an existing file or directory tree (repeatable)
-    --home             use an existing directory as HOME (read-write) instead of a throwaway temp dir`,
+    --home             use an existing directory as HOME (read-write) instead of a throwaway temp dir
+    --home-clone      copy-on-write clone an existing file or directory into the throwaway home
+                      (repeatable); writes to clones stay in the sandbox and vanish at exit
+    --env-allow        pass through named environment variables from the parent (comma-separated, repeatable);
+                       all others are withheld; the child gets OS defaults for PATH, LANG, TERM`,
 		"Run a command under a macOS sandbox profile (mktemp shim included)",
 		func(a []string) int {
 			opts, cmdArgs, err := parseSandboxExecArgs(a)
@@ -142,11 +154,31 @@ func parseSandboxExecArgs(args []string) (sandboxProfileOptions, []string, error
 			remaining = remaining[1:]
 			continue
 		}
+		if v, ok := strings.CutPrefix(a, "--home-clone="); ok {
+			if v == "" {
+				return sandboxProfileOptions{}, nil, errors.New("missing value for --home-clone")
+			}
+			opts.HomeClone = append(opts.HomeClone, v)
+			remaining = remaining[1:]
+			continue
+		}
 		if v, ok := strings.CutPrefix(a, "--allow-write="); ok {
 			if v == "" {
 				return sandboxProfileOptions{}, nil, errors.New("missing value for --allow-write")
 			}
 			opts.AllowWrite = append(opts.AllowWrite, v)
+			remaining = remaining[1:]
+			continue
+		}
+		if v, ok := strings.CutPrefix(a, "--env-allow="); ok {
+			if v == "" {
+				return sandboxProfileOptions{}, nil, errors.New("missing value for --env-allow")
+			}
+			names, err := parseEnvAllowNames(v)
+			if err != nil {
+				return sandboxProfileOptions{}, nil, err
+			}
+			opts.EnvAllow = append(opts.EnvAllow, names...)
 			remaining = remaining[1:]
 			continue
 		}
@@ -156,6 +188,12 @@ func parseSandboxExecArgs(args []string) (sandboxProfileOptions, []string, error
 				return sandboxProfileOptions{}, nil, errors.New("missing value for --home")
 			}
 			opts.HomeDir = remaining[1]
+			remaining = remaining[1:]
+		case "--home-clone":
+			if len(remaining) < 2 || remaining[1] == "" {
+				return sandboxProfileOptions{}, nil, errors.New("missing value for --home-clone")
+			}
+			opts.HomeClone = append(opts.HomeClone, remaining[1])
 			remaining = remaining[1:]
 		case "--allow-read", "--allow-write":
 			if len(remaining) < 2 || remaining[1] == "" {
@@ -185,6 +223,16 @@ func parseSandboxExecArgs(args []string) (sandboxProfileOptions, []string, error
 			}
 			opts.HTTPAllowHosts = append(opts.HTTPAllowHosts, patterns...)
 			remaining = remaining[1:]
+		case "--env-allow":
+			if len(remaining) < 2 {
+				return sandboxProfileOptions{}, nil, errors.New("missing value for --env-allow")
+			}
+			names, err := parseEnvAllowNames(remaining[1])
+			if err != nil {
+				return sandboxProfileOptions{}, nil, err
+			}
+			opts.EnvAllow = append(opts.EnvAllow, names...)
+			remaining = remaining[1:]
 		case "--localhost-allow":
 			if len(remaining) < 2 {
 				return sandboxProfileOptions{}, nil, errors.New("missing value for --localhost-allow")
@@ -212,6 +260,9 @@ func parseSandboxExecArgs(args []string) (sandboxProfileOptions, []string, error
 	}
 	if opts.AllowNetwork && (len(opts.HTTPAllowHosts) > 0 || len(opts.LocalhostAllowPorts) > 0 || len(opts.LocalhostListenPorts) > 0) {
 		return sandboxProfileOptions{}, nil, errors.New("--network cannot be combined with --http-allow, --localhost-allow, or --localhost-listen-allow")
+	}
+	if len(opts.HomeClone) > 0 && opts.HomeDir != "" {
+		return sandboxProfileOptions{}, nil, errors.New("--home-clone cannot be combined with --home: clones seed a throwaway home")
 	}
 	return opts, remaining, nil
 }
@@ -258,6 +309,9 @@ func runSandboxExecWithOptions(baseDir string, args []string, envOverride map[st
 
 	var homeDir string
 	if opts.HomeDir != "" {
+		if len(opts.HomeClone) > 0 {
+			return exitError, errors.New("--home-clone cannot be combined with --home: clones seed a throwaway home")
+		}
 		resolved, err := resolveAllowPaths(baseDir, []string{opts.HomeDir})
 		if err != nil {
 			return exitError, fmt.Errorf("--home: %w", err)
@@ -271,6 +325,11 @@ func runSandboxExecWithOptions(baseDir string, args []string, envOverride map[st
 		homeDir, err = os.MkdirTemp(tmpDir, "sandbox-home.")
 		if err != nil {
 			return exitError, fmt.Errorf("home: %w", err)
+		}
+		if len(opts.HomeClone) > 0 {
+			if err := seedHomeClones(homeDir, tmpDir, userHome, baseDir, opts.HomeClone); err != nil {
+				return exitError, fmt.Errorf("--home-clone: %w", err)
+			}
 		}
 	}
 
@@ -296,7 +355,8 @@ func runSandboxExecWithOptions(baseDir string, args []string, envOverride map[st
 		}
 	}
 
-	pathEnv := os.Getenv("PATH")
+	baseEnv := execBaseEnv(opts.EnvAllow)
+	pathEnv := baseEnv["PATH"]
 	if envOverride != nil {
 		if v, ok := envOverride["PATH"]; ok {
 			pathEnv = v
@@ -354,9 +414,11 @@ func runSandboxExecWithOptions(baseDir string, args []string, envOverride map[st
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	// PATH already includes the caller override plus the shim. Apply it last
-	// so command lookup and the PATH-derived sandbox rules use the same value.
-	cmd.Env = mergeEnv(os.Environ(), map[string]string{
+	// The child env is sanitized: OS defaults plus --env-allow passthrough,
+	// then sandbox-managed vars, then caller overrides. PATH already includes
+	// the shim; apply it last so command lookup and the PATH-derived sandbox
+	// rules use the same value.
+	cmd.Env = mergeEnv(nil, baseEnv, map[string]string{
 		"HOME":   homeDir,
 		"TMPDIR": tmpDir,
 		"TMP":    tmpDir,
@@ -841,6 +903,184 @@ func isUsersPath(p string) bool {
 		p == "/System/Volumes/Data/Users" || strings.HasPrefix(p, "/System/Volumes/Data/Users/")
 }
 
+// seedHomeClones copies each spec into the throwaway home before the sandbox
+// starts, so the clones exist inside homeDir — which the profile allows
+// read-write and which is deleted at exit. Sources are APFS clonefile'd onto
+// the same volume and copied normally across volumes; either way the child's
+// writes to a clone never reach the original.
+func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) error {
+	// Clone sources are symlink-resolved, so home comparisons must resolve too.
+	if real, err := filepath.EvalSymlinks(userHome); err == nil {
+		userHome = real
+	}
+	type cloneSpec struct {
+		spec      string
+		src       string
+		dst       string
+		mergeHome bool
+	}
+	clones := make([]cloneSpec, 0, len(specs))
+	for _, spec := range specs {
+		resolved, err := resolveAllowPaths(baseDir, []string{spec})
+		if err != nil {
+			return err
+		}
+		src := resolved[len(resolved)-1]
+		if src == "/" || trimDataVolumeAlias(src) == "/" {
+			return fmt.Errorf("cannot clone the filesystem root: %s", spec)
+		}
+		if pathWithin(src, tmpDir) {
+			return fmt.Errorf("source is inside the sandbox tmp dir: %s", spec)
+		}
+		dst, mergeHome := cloneDest(src, homeDir, userHome)
+		if pathWithin(dst, src) {
+			return fmt.Errorf("destination would land inside the source: %s", spec)
+		}
+		cl := cloneSpec{spec: spec, src: src, dst: dst, mergeHome: mergeHome}
+		// A recursive home merge must precede copies that could plant
+		// destination symlinks anywhere in its tree.
+		if mergeHome {
+			clones = append([]cloneSpec{cl}, clones...)
+		} else {
+			clones = append(clones, cl)
+		}
+	}
+	// Overlapping specs are order-dependent during copying, so reject the
+	// combination up front instead of letting a later clone overwrite an
+	// earlier one's output.
+	for i := range clones {
+		for j := i + 1; j < len(clones); j++ {
+			if pathWithin(clones[i].src, clones[j].src) || pathWithin(clones[j].src, clones[i].src) {
+				return fmt.Errorf("overlapping sources: %s and %s", clones[i].spec, clones[j].spec)
+			}
+		}
+	}
+	for _, cl := range clones {
+		// Earlier clones may have populated any component, including the leaf.
+		rel, err := filepath.Rel(homeDir, cl.dst)
+		if err != nil {
+			return err
+		}
+		path := homeDir
+		for _, component := range strings.Split(rel, string(filepath.Separator)) {
+			path = filepath.Join(path, component)
+			info, err := os.Lstat(path)
+			if os.IsNotExist(err) {
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", cl.spec, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%s: symlink in clone destination: %s", cl.spec, path)
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(cl.dst), 0700); err != nil {
+			return fmt.Errorf("%s: %w", cl.spec, err)
+		}
+		src := cl.src
+		if !cl.mergeHome {
+			if fi, err := os.Stat(cl.dst); err == nil && fi.IsDir() {
+				// cp -R would nest src inside an existing dst directory;
+				// replace it so the destination always mirrors the source.
+				if err := os.RemoveAll(cl.dst); err != nil {
+					return fmt.Errorf("%s: %w", cl.spec, err)
+				}
+			}
+		}
+		args := []string{"-a"}
+		if sameDevice(src, homeDir) {
+			args = append(args, "-c")
+		}
+		if cl.mergeHome {
+			src = src + "/."
+		}
+		args = append(args, src, cl.dst)
+		if out, err := exec.Command("/bin/cp", args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s: cp: %s", cl.spec, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+// dataVolumePrefix is the APFS firmlink prefix under which the data volume
+// exposes the same paths (e.g. /Users/x) as the synthetic root.
+const dataVolumePrefix = "/System/Volumes/Data"
+
+// trimDataVolumeAlias strips the /System/Volumes/Data firmlink prefix so
+// two spellings of the same path (/Users/x and /System/Volumes/Data/Users/x)
+// compare equal. Home directories are visible under both spellings, so
+// home-vs-source matching must normalize both sides or clone destinations
+// fall into the wrong layout. The result is always a clean absolute path;
+// input without the prefix, or with a non-boundary match such as
+// /System/Volumes/DataExtra, is returned unchanged.
+func trimDataVolumeAlias(p string) string {
+	if p == dataVolumePrefix {
+		return "/"
+	}
+	if rel, ok := strings.CutPrefix(p, dataVolumePrefix+string(filepath.Separator)); ok {
+		return string(filepath.Separator) + rel
+	}
+	return p
+}
+
+// cloneDest maps a clone source onto a destination inside the throwaway home.
+// A source under the real home keeps its home-relative path; the home itself
+// merges into the destination; anything else mirrors from the filesystem root.
+// Both sides are normalized with trimDataVolumeAlias so /Users and
+// /System/Volumes/Data/Users spellings match; root-mirror destinations still
+// use the real, untrimmed src path.
+func cloneDest(src, homeDir, userHome string) (dst string, mergeHome bool) {
+	trimmedSrc := trimDataVolumeAlias(src)
+	trimmedHome := trimDataVolumeAlias(userHome)
+	if trimmedSrc == trimmedHome {
+		return homeDir, true
+	}
+	if rel, ok := strings.CutPrefix(trimmedSrc, trimmedHome+string(filepath.Separator)); ok {
+		return filepath.Join(homeDir, rel), false
+	}
+	return filepath.Join(homeDir, strings.TrimPrefix(src, "/")), false
+}
+
+// pathWithin reports whether p equals or lives under dir. Both sides are
+// cleaned and symlink-resolved before comparing, so /var vs /private/var
+// spellings of the same directory don't slip past the check.
+func pathWithin(p, dir string) bool {
+	cleanP := filepath.Clean(p)
+	cleanDir := filepath.Clean(dir)
+	if real, err := filepath.EvalSymlinks(cleanP); err == nil {
+		cleanP = real
+	}
+	if real, err := filepath.EvalSymlinks(cleanDir); err == nil {
+		cleanDir = real
+	}
+	if cleanP == cleanDir {
+		return true
+	}
+	_, ok := strings.CutPrefix(cleanP, cleanDir+string(filepath.Separator))
+	return ok
+}
+
+func sameDevice(a, b string) bool {
+	sa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	sb, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	da, ok := sa.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	db, ok := sb.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	return da.Dev == db.Dev
+}
+
 func buildAllowPathRules(readPaths, writePaths []string) string {
 	var buf bytes.Buffer
 	ancestors := map[string]bool{}
@@ -904,6 +1144,64 @@ func mergeEnv(base []string, add ...map[string]string) []string {
 		res = append(res, k+"="+v)
 	}
 	return res
+}
+
+// sanitizedExecEnvDefaults are the OS-default values the sandboxed child
+// receives for PATH, LANG, and TERM. Every other parent environment variable
+// is withheld unless named by --env-allow.
+func sanitizedExecEnvDefaults() map[string]string {
+	return map[string]string{
+		"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+		"LANG": "en_US.UTF-8",
+		"TERM": "xterm-256color",
+	}
+}
+
+// execBaseEnv builds the sanitized base environment for the sandboxed child:
+// OS defaults plus the values of parent variables named by --env-allow.
+func execBaseEnv(envAllow []string) map[string]string {
+	base := sanitizedExecEnvDefaults()
+	for _, name := range envAllow {
+		if v, ok := os.LookupEnv(name); ok {
+			base[name] = v
+		}
+	}
+	return base
+}
+
+func parseEnvAllowNames(raw string) ([]string, error) {
+	parts := strings.Split(raw, ",")
+	names := make([]string, 0, len(parts))
+	seen := map[string]bool{}
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if !isValidEnvName(name) {
+			return nil, fmt.Errorf("invalid --env-allow name %q", part)
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil, errors.New("missing environment variable name for --env-allow")
+	}
+	return names, nil
+}
+
+func isValidEnvName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '_' || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || (i > 0 && '0' <= c && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 type sandboxHTTPProxy struct {

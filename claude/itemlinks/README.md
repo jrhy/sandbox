@@ -70,10 +70,83 @@ The page infers everything from the text; nothing is annotated by hand.
 - `sidecar/index.html`: the page. An ID that leads a line or list item is a definition;
   a fresh `X1` without a refinement marker starts a new list of that prefix.
 
+## Agent API
+
+The sidecar doubles as a read API over the session, for agents answering questions
+about a session without opening the page. Each run writes `data/<session>.port` and
+`data/<session>.token` (mode 600) beside the mirror; stale files can outlive a
+session, so treat a refused connection as "look for another". Data routes take the
+token as `Authorization: Bearer` or `?t=`.
+
+- `GET /search?q=<text>&context=<rows>&limit=<n>` — server-side grep over prompts,
+  replies and tool summaries; each match carries its surrounding rows and the hit's
+  index inside them. Literal by default; `&re=1` takes a regex.
+- `GET /items` — every itemized ID with all its versions (definitions and
+  refinements), each stamped with its row, role and time; `GET /items/<ID>` for one.
+  These use the same inference as the page, served from the shared `sidecar/items.js`.
+- `GET /text` — the whole transcript as markdown; tool rows stay one-line summaries.
+- `GET /rows` / `GET /rows?since=<ms>` — the raw JSON rows, or only those newer
+  than an exclusive timestamp cursor.
+- `GET /events` — the SSE stream, for following a live session.
+- `POST /prompt` — queue a prompt for the session; it is submitted between turns.
+
+### Examples
+
+Look up one item, structured — "what is F114 about" without reading the transcript:
+
+```sh
+PORT=$(cat data/<session>.port); TOKEN=$(cat data/<session>.token)
+B=http://127.0.0.1:$PORT
+curl -s "http://127.0.0.1:$PORT/items/F114?t=$TOKEN"
+# → {"id":"F114","prefix":"F","versions":[{"row":378,"role":"assistant","text":"**F114. ..."}]}
+```
+
+Find where an ID is discussed when you want the conversation around it:
+
+```sh
+curl -s "http://127.0.0.1:$PORT/search?q=F114&t=$TOKEN&context=2"
+```
+
+Watch a live session: catch up on history, then follow the stream. `row` events are
+finished prompts/replies; `draft` is streaming text (chatty — filter if you do not
+need it); `tool` reports each call with trimmed output. The server sends a `: ping`
+comment every 25 s to keep idle connections alive.
+
+Every event is an `event: <name>` line followed by a `data: <json>` line, so a filter
+must keep both — matching only the `event:` lines drops the payloads. This awk keeps
+just the finished turns, comments and everything else away:
+
+```sh
+curl -s "$B/rows?t=$TOKEN" > history.json   # catch up on what happened so far
+curl -sN "$B/events?t=$TOKEN" | awk '/^:/{next} /^event:/{keep=($2=="row")} keep'
+```
+
+(`curl -sN "$B/events?t=$TOKEN"` unfiltered shows everything, including streaming
+drafts.)
+
+A run in its own terminal session (so it outlives single commands), polled for new
+frames, is the shape a monitoring subagent takes: start the `curl -sN` above as a
+background session, then poll it — each poll returns only the frames since the last one.
+
+Send a prompt back into the session. The route needs both auth layers: the token
+authenticates the caller, and the `origin` header must be the page's own origin,
+proving the sender is not a foreign site:
+
+```sh
+curl -s -X POST "$B/prompt?t=$TOKEN" \
+  -H "origin: $B" -H 'content-type: application/json' \
+  -d '{"text":"git fetch origin"}'
+# → queued
+```
+
+The session submits it between turns; the model reads it as sent by this plugin, and
+the mirror records it as a user row.
+
 ## Security
 
 The token reaches the page only in the URL fragment and is required on every data
 route; requests must name `127.0.0.1:<port>` as their host, and prompts need the page's
-own origin. Any process running as you can still read the token while the session runs.
+own origin. Any process running as you can still read the token while the session runs;
+the discovery files keep it owner-only on disk, and nothing secret is served over HTTP.
 
 Requires Bun at `/opt/homebrew/bin/bun`.

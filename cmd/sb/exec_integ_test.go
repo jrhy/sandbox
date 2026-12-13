@@ -391,6 +391,63 @@ func TestExecLong_HTTPAllowSetsProxyEnv(t *testing.T) {
 	}
 }
 
+func TestExecLong_EnvSanitizedByDefault(t *testing.T) {
+	requireLongTest(t)
+	t.Setenv("SB_PARENT_SECRET", "hunter2")
+	t.Setenv("LANG", "tr_TR.UTF-8")
+	t.Setenv("PATH", "/opt/sb-parent-marker:/usr/bin:/bin")
+	baseDir := userTempDir(t)
+	var stdout, stderr bytes.Buffer
+	code, err := runSandboxExecWithOptions(
+		baseDir,
+		[]string{"/usr/bin/env"},
+		nil,
+		sandboxProfileOptions{},
+		bytes.NewReader(nil),
+		&stdout, &stderr,
+	)
+	out := stdout.String() + stderr.String()
+	if err != nil || code != 0 {
+		t.Fatalf("env sanitization test failed: code=%d err=%v out=%s", code, err, out)
+	}
+	env := parseExecEnvOutput(out)
+	if _, ok := env["SB_PARENT_SECRET"]; ok {
+		t.Fatalf("SB_PARENT_SECRET leaked into sandbox: %q", env["SB_PARENT_SECRET"])
+	}
+	if env["LANG"] != "en_US.UTF-8" {
+		t.Fatalf("LANG=%q want en_US.UTF-8", env["LANG"])
+	}
+	if strings.Contains(env["PATH"], "/opt/sb-parent-marker") {
+		t.Fatalf("parent PATH leaked into sandbox: %q", env["PATH"])
+	}
+	if env["HOME"] == "" || env["TMPDIR"] == "" {
+		t.Fatalf("sandbox-managed vars missing: HOME=%q TMPDIR=%q", env["HOME"], env["TMPDIR"])
+	}
+}
+
+func TestExecLong_EnvAllowPassesNamedVars(t *testing.T) {
+	requireLongTest(t)
+	t.Setenv("SB_PARENT_SECRET", "hunter2")
+	baseDir := userTempDir(t)
+	var stdout, stderr bytes.Buffer
+	code, err := runSandboxExecWithOptions(
+		baseDir,
+		[]string{"/usr/bin/env"},
+		nil,
+		sandboxProfileOptions{EnvAllow: []string{"SB_PARENT_SECRET"}},
+		bytes.NewReader(nil),
+		&stdout, &stderr,
+	)
+	out := stdout.String() + stderr.String()
+	if err != nil || code != 0 {
+		t.Fatalf("--env-allow test failed: code=%d err=%v out=%s", code, err, out)
+	}
+	env := parseExecEnvOutput(out)
+	if env["SB_PARENT_SECRET"] != "hunter2" {
+		t.Fatalf("SB_PARENT_SECRET=%q want hunter2", env["SB_PARENT_SECRET"])
+	}
+}
+
 func TestExecLong_HTTPAllowWithLocalhostAllowSetsNoProxyEnv(t *testing.T) {
 	requireLongTest(t)
 	t.Parallel()
@@ -1413,5 +1470,94 @@ func TestExecLong_PATHPreservesAllowedRelativeAndMissingEntries(t *testing.T) {
 	}
 	if !strings.HasSuffix(out.String(), ":"+value) {
 		t.Fatalf("PATH not preserved: %q", out.String())
+	}
+}
+
+func TestExecLong_HomeCloneSeedsThrowawayHome(t *testing.T) {
+	requireLongTest(t)
+	t.Parallel()
+	baseDir := userTempDir(t)
+	seedDir := userTempDir(t)
+	configDir := filepath.Join(seedDir, ".codex")
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	configPath := filepath.Join(configDir, "config.toml")
+	if err := os.WriteFile(configPath, []byte("v1\n"), 0600); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+
+	homeRel, ok := strings.CutPrefix(configPath, userHomeForTests(t)+string(filepath.Separator))
+	if !ok {
+		t.Fatalf("seed not under home: %s", configPath)
+	}
+	script := fmt.Sprintf(`echo "HOME=$HOME"; cat "$HOME/%s"; echo v2 > "$HOME/%s"; echo fresh > "$HOME/%s"`, homeRel, homeRel, homeRel)
+	var out bytes.Buffer
+	code, err := runSandboxExecWithOptions(baseDir, []string{"/bin/sh", "-c", script}, nil,
+		sandboxProfileOptions{MinimalFS: true, HomeClone: []string{configPath}}, bytes.NewReader(nil), &out, &out)
+	if err != nil || code != 0 {
+		t.Fatalf("home clone failed: code=%d err=%v out=%s", code, err, out.String())
+	}
+	if !strings.Contains(out.String(), "v1\n") {
+		t.Fatalf("seeded content missing: %s", out.String())
+	}
+	homePath := ""
+	for _, line := range strings.Split(out.String(), "\n") {
+		if rest, ok := strings.CutPrefix(line, "HOME="); ok {
+			homePath = rest
+		}
+	}
+	if homePath == "" {
+		t.Fatalf("no HOME line in output: %s", out.String())
+	}
+	if _, err := os.Stat(homePath); !os.IsNotExist(err) {
+		t.Fatalf("throwaway home survived exit: %s (stat err=%v)", homePath, err)
+	}
+	original, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read original: %v", err)
+	}
+	if string(original) != "v1\n" {
+		t.Fatalf("original modified: %q", string(original))
+	}
+	entries, err := os.ReadDir(configDir)
+	if err != nil {
+		t.Fatalf("read seed dir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "config.toml" {
+		t.Fatalf("unexpected files in seed dir: %v", entries)
+	}
+}
+
+func TestExecLong_HomeCloneWithNoUser(t *testing.T) {
+	requireLongTest(t)
+	t.Parallel()
+	baseDir := userTempDir(t)
+	seedDir := userTempDir(t)
+	seedFile := filepath.Join(seedDir, "seed.txt")
+	if err := os.WriteFile(seedFile, []byte("seeded\n"), 0600); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+
+	homeRel, ok := strings.CutPrefix(seedFile, userHomeForTests(t)+string(filepath.Separator))
+	if !ok {
+		t.Fatalf("seed not under home: %s", seedFile)
+	}
+	script := fmt.Sprintf(`cat "$HOME/%s"; echo x >> "$HOME/%s"`, homeRel, homeRel)
+	var out bytes.Buffer
+	code, err := runSandboxExecWithOptions(baseDir, []string{"/bin/sh", "-c", script}, nil,
+		sandboxProfileOptions{NoUser: true, HomeClone: []string{seedFile}}, bytes.NewReader(nil), &out, &out)
+	if err != nil || code != 0 {
+		t.Fatalf("home clone with --no-user failed: code=%d err=%v out=%s", code, err, out.String())
+	}
+	if !strings.Contains(out.String(), "seeded") {
+		t.Fatalf("seeded content missing: %s", out.String())
+	}
+	original, err := os.ReadFile(seedFile)
+	if err != nil {
+		t.Fatalf("read original: %v", err)
+	}
+	if string(original) != "seeded\n" {
+		t.Fatalf("original modified: %q", string(original))
 	}
 }
