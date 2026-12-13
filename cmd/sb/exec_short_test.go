@@ -1113,6 +1113,7 @@ func TestSeedHomeClonesRejections(t *testing.T) {
 		{name: "tmpDir itself", spec: tmpDir, wantErr: "sandbox tmp dir"},
 		{name: "under tmpDir", spec: insideDir, wantErr: "sandbox tmp dir"},
 		{name: "filesystem root", spec: "/", wantErr: "filesystem root"},
+		{name: "data volume root", spec: "/System/Volumes/Data", wantErr: "filesystem root"},
 	}
 	linkPath := filepath.Join(t.TempDir(), "link-to-seed")
 	if err := os.Symlink(insideReal, linkPath); err == nil {
@@ -1151,6 +1152,74 @@ func TestSeedHomeClonesRejections(t *testing.T) {
 	}
 	if string(got) != "127.0.0.1 localhost\n" {
 		t.Fatalf("root-mirror clone content: got %q", got)
+	}
+}
+
+func TestSeedHomeClonesOverlappingSources(t *testing.T) {
+	t.Parallel()
+	realHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(realHome, ".profile"), []byte("export A=1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(realHome, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "x"), []byte("x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deep := filepath.Join(sub, "deep")
+	if err := os.MkdirAll(deep, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	overlayHome := filepath.Join(tmpDir, "sandbox-home.x")
+	if err := os.MkdirAll(overlayHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	baseDir := t.TempDir()
+
+	testCases := [][]string{
+		{realHome, realHome},
+		{realHome, sub},
+		{sub, realHome},
+		{sub, deep},
+		{deep, sub},
+	}
+	for _, tc := range testCases {
+		err := seedHomeClones(overlayHome, tmpDir, realHome, baseDir, tc)
+		if err == nil {
+			t.Fatalf("specs %q: expected error", tc)
+		}
+		if !strings.Contains(err.Error(), "overlapping sources") {
+			t.Fatalf("specs %q: got %v; want error containing %q", tc, err, "overlapping sources")
+		}
+	}
+
+	// Disjoint sources still clone side by side.
+	parent := filepath.Join(t.TempDir(), "srcs")
+	left := filepath.Join(parent, "left")
+	right := filepath.Join(parent, "right")
+	for _, d := range []string{left, right} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "f"), []byte(d+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := seedHomeClones(overlayHome, tmpDir, realHome, baseDir, []string{left, right}); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{left, right} {
+		dReal, err := filepath.EvalSymlinks(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(overlayHome, strings.TrimPrefix(dReal, "/"), "f"))
+		if err != nil || string(got) != d+"\n" {
+			t.Fatalf("clone of %s: got %q err %v", d, got, err)
+		}
 	}
 }
 
@@ -1194,6 +1263,85 @@ func TestPathWithin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := pathWithin(tc.p, tc.dir); got != tc.want {
 				t.Fatalf("pathWithin(%q, %q) = %v; want %v", tc.p, tc.dir, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTrimDataVolumeAlias(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name string
+		p    string
+		want string
+	}{
+		{name: "data volume alias", p: "/System/Volumes/Data/Users/x", want: "/Users/x"},
+		{name: "alias prefix only", p: "/System/Volumes/Data", want: "/"},
+		{name: "real path unchanged", p: "/Users/x", want: "/Users/x"},
+		{name: "unrelated path unchanged", p: "/etc/hosts", want: "/etc/hosts"},
+		{name: "non-boundary match unchanged", p: "/System/Volumes/DataExtra/x", want: "/System/Volumes/DataExtra/x"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := trimDataVolumeAlias(tc.p); got != tc.want {
+				t.Fatalf("trimDataVolumeAlias(%q) = %q; want %q", tc.p, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCloneDestDataVolumeAlias(t *testing.T) {
+	t.Parallel()
+	const overlayHome = "/overlay/home"
+	testCases := []struct {
+		name          string
+		src           string
+		userHome      string
+		wantDst       string
+		wantMergeHome bool
+	}{
+		{
+			name:          "src real spelling under data-volume home",
+			src:           "/Users/x/.codex/config.toml",
+			userHome:      "/System/Volumes/Data/Users/x",
+			wantDst:       "/overlay/home/.codex/config.toml",
+			wantMergeHome: false,
+		},
+		{
+			name:          "src data-volume spelling under real home",
+			src:           "/System/Volumes/Data/Users/x/.codex/config.toml",
+			userHome:      "/Users/x",
+			wantDst:       "/overlay/home/.codex/config.toml",
+			wantMergeHome: false,
+		},
+		{
+			name:          "merge: src data-volume spelling equals real home",
+			src:           "/System/Volumes/Data/Users/x",
+			userHome:      "/Users/x",
+			wantDst:       overlayHome,
+			wantMergeHome: true,
+		},
+		{
+			name:          "merge: src real spelling equals data-volume home",
+			src:           "/Users/x",
+			userHome:      "/System/Volumes/Data/Users/x",
+			wantDst:       overlayHome,
+			wantMergeHome: true,
+		},
+		{
+			name:          "external path still root-mirrors",
+			src:           "/etc/hosts",
+			userHome:      "/System/Volumes/Data/Users/x",
+			wantDst:       "/overlay/home/etc/hosts",
+			wantMergeHome: false,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst, mergeHome := cloneDest(tc.src, overlayHome, tc.userHome)
+			if dst != tc.wantDst || mergeHome != tc.wantMergeHome {
+				t.Fatalf("cloneDest(%q, %q, %q) = (%q, %v); want (%q, %v)",
+					tc.src, overlayHome, tc.userHome, dst, mergeHome, tc.wantDst, tc.wantMergeHome)
 			}
 		})
 	}

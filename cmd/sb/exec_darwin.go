@@ -913,13 +913,20 @@ func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) e
 	if real, err := filepath.EvalSymlinks(userHome); err == nil {
 		userHome = real
 	}
+	type cloneSpec struct {
+		spec      string
+		src       string
+		dst       string
+		mergeHome bool
+	}
+	clones := make([]cloneSpec, 0, len(specs))
 	for _, spec := range specs {
 		resolved, err := resolveAllowPaths(baseDir, []string{spec})
 		if err != nil {
 			return err
 		}
 		src := resolved[len(resolved)-1]
-		if src == "/" {
+		if src == "/" || trimDataVolumeAlias(src) == "/" {
 			return fmt.Errorf("cannot clone the filesystem root: %s", spec)
 		}
 		if pathWithin(src, tmpDir) {
@@ -929,15 +936,29 @@ func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) e
 		if pathWithin(dst, src) {
 			return fmt.Errorf("destination would land inside the source: %s", spec)
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
-			return fmt.Errorf("%s: %w", spec, err)
+		clones = append(clones, cloneSpec{spec: spec, src: src, dst: dst, mergeHome: mergeHome})
+	}
+	// Overlapping specs are order-dependent during copying, so reject the
+	// combination up front instead of letting a later clone overwrite an
+	// earlier one's output.
+	for i := range clones {
+		for j := i + 1; j < len(clones); j++ {
+			if pathWithin(clones[i].src, clones[j].src) || pathWithin(clones[j].src, clones[i].src) {
+				return fmt.Errorf("overlapping sources: %s and %s", clones[i].spec, clones[j].spec)
+			}
 		}
-		if !mergeHome {
-			if fi, err := os.Stat(dst); err == nil && fi.IsDir() {
+	}
+	for _, cl := range clones {
+		if err := os.MkdirAll(filepath.Dir(cl.dst), 0700); err != nil {
+			return fmt.Errorf("%s: %w", cl.spec, err)
+		}
+		src := cl.src
+		if !cl.mergeHome {
+			if fi, err := os.Stat(cl.dst); err == nil && fi.IsDir() {
 				// cp -R would nest src inside an existing dst directory;
 				// replace it so the destination always mirrors the source.
-				if err := os.RemoveAll(dst); err != nil {
-					return fmt.Errorf("%s: %w", spec, err)
+				if err := os.RemoveAll(cl.dst); err != nil {
+					return fmt.Errorf("%s: %w", cl.spec, err)
 				}
 			}
 		}
@@ -945,28 +966,52 @@ func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) e
 		if sameDevice(src, homeDir) {
 			args = append(args, "-c")
 		}
-		if mergeHome {
+		if cl.mergeHome {
 			src = src + "/."
 		}
-		args = append(args, src, dst)
+		args = append(args, src, cl.dst)
 		if out, err := exec.Command("/bin/cp", args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("%s: cp: %s", spec, strings.TrimSpace(string(out)))
+			return fmt.Errorf("%s: cp: %s", cl.spec, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil
 }
 
+// dataVolumePrefix is the APFS firmlink prefix under which the data volume
+// exposes the same paths (e.g. /Users/x) as the synthetic root.
+const dataVolumePrefix = "/System/Volumes/Data"
+
+// trimDataVolumeAlias strips the /System/Volumes/Data firmlink prefix so
+// two spellings of the same path (/Users/x and /System/Volumes/Data/Users/x)
+// compare equal. Home directories are visible under both spellings, so
+// home-vs-source matching must normalize both sides or clone destinations
+// fall into the wrong layout. The result is always a clean absolute path;
+// input without the prefix, or with a non-boundary match such as
+// /System/Volumes/DataExtra, is returned unchanged.
+func trimDataVolumeAlias(p string) string {
+	if p == dataVolumePrefix {
+		return "/"
+	}
+	if rel, ok := strings.CutPrefix(p, dataVolumePrefix+string(filepath.Separator)); ok {
+		return string(filepath.Separator) + rel
+	}
+	return p
+}
+
 // cloneDest maps a clone source onto a destination inside the throwaway home.
 // A source under the real home keeps its home-relative path; the home itself
 // merges into the destination; anything else mirrors from the filesystem root.
+// Both sides are normalized with trimDataVolumeAlias so /Users and
+// /System/Volumes/Data/Users spellings match; root-mirror destinations still
+// use the real, untrimmed src path.
 func cloneDest(src, homeDir, userHome string) (dst string, mergeHome bool) {
-	for _, h := range []string{userHome, "/System/Volumes/Data" + userHome} {
-		if src == h {
-			return homeDir, true
-		}
-		if rel, ok := strings.CutPrefix(src, h+string(filepath.Separator)); ok {
-			return filepath.Join(homeDir, rel), false
-		}
+	trimmedSrc := trimDataVolumeAlias(src)
+	trimmedHome := trimDataVolumeAlias(userHome)
+	if trimmedSrc == trimmedHome {
+		return homeDir, true
+	}
+	if rel, ok := strings.CutPrefix(trimmedSrc, trimmedHome+string(filepath.Separator)); ok {
+		return filepath.Join(homeDir, rel), false
 	}
 	return filepath.Join(homeDir, strings.TrimPrefix(src, "/")), false
 }
