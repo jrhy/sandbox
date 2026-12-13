@@ -7,14 +7,29 @@ OUT=$HOME/inst/itemlinks-merged-events.log
 PIDDIR=$HOME/inst/itemlinks-collect-pids
 mkdir -p "$PIDDIR"
 
-st(){ python3 -c 'import time;print("%.3f"%time.time())'; }
-
 capture(){
   local tag=$1 port=$2 token=$3
   local B="http://127.0.0.1:$port"
-  curl -sN "$B/events?t=$token" | while IFS= read -r line; do
-    printf '%s %s %s\n' "$(st)" "$tag" "$line" >> "$OUT"
-  done
+  curl -sN "$B/events?t=$token" | python3 -c '
+import fcntl
+import sys
+import time
+
+tag, path = sys.argv[1:]
+frame = []
+for line in sys.stdin:
+    if not line.endswith("\n"):
+        break
+    if line.endswith("\r\n"):
+        line = line[:-2] + "\n"
+    frame.append(f"{time.time():.3f} {tag} {line}")
+    if line == "\n":
+        with open(path, "a") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            log.writelines(frame)
+            log.flush()
+        frame.clear()
+' "$tag" "$OUT"
 }
 
 while true; do

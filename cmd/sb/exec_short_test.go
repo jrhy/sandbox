@@ -1050,6 +1050,33 @@ func TestSeedHomeClones(t *testing.T) {
 	}
 }
 
+func TestSeedHomeClonesRejectsDestinationSymlinks(t *testing.T) {
+	realHome := t.TempDir()
+	src := filepath.Join(realHome, "config", "seed")
+	if err := os.Mkdir(filepath.Dir(src), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte("seed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"config", "config/seed"} {
+		t.Run(rel, func(t *testing.T) {
+			overlay := t.TempDir()
+			link := filepath.Join(overlay, rel)
+			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(t.TempDir(), link); err != nil {
+				t.Fatal(err)
+			}
+			err := seedHomeClones(overlay, t.TempDir(), realHome, realHome, []string{src})
+			if err == nil || !strings.Contains(err.Error(), "symlink in clone destination") {
+				t.Fatalf("expected destination symlink error, got %v", err)
+			}
+		})
+	}
+}
+
 func TestSeedHomeClonesMergeHome(t *testing.T) {
 	t.Parallel()
 	realHome := t.TempDir()

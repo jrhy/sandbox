@@ -936,7 +936,14 @@ func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) e
 		if pathWithin(dst, src) {
 			return fmt.Errorf("destination would land inside the source: %s", spec)
 		}
-		clones = append(clones, cloneSpec{spec: spec, src: src, dst: dst, mergeHome: mergeHome})
+		cl := cloneSpec{spec: spec, src: src, dst: dst, mergeHome: mergeHome}
+		// A recursive home merge must precede copies that could plant
+		// destination symlinks anywhere in its tree.
+		if mergeHome {
+			clones = append([]cloneSpec{cl}, clones...)
+		} else {
+			clones = append(clones, cl)
+		}
 	}
 	// Overlapping specs are order-dependent during copying, so reject the
 	// combination up front instead of letting a later clone overwrite an
@@ -949,6 +956,25 @@ func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) e
 		}
 	}
 	for _, cl := range clones {
+		// Earlier clones may have populated any component, including the leaf.
+		rel, err := filepath.Rel(homeDir, cl.dst)
+		if err != nil {
+			return err
+		}
+		path := homeDir
+		for _, component := range strings.Split(rel, string(filepath.Separator)) {
+			path = filepath.Join(path, component)
+			info, err := os.Lstat(path)
+			if os.IsNotExist(err) {
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", cl.spec, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%s: symlink in clone destination: %s", cl.spec, path)
+			}
+		}
 		if err := os.MkdirAll(filepath.Dir(cl.dst), 0700); err != nil {
 			return fmt.Errorf("%s: %w", cl.spec, err)
 		}
