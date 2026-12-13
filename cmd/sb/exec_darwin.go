@@ -68,6 +68,7 @@ func init() {
     --allow-write      allow reading and writing an existing file or directory tree (repeatable)
     --home             use an existing directory as HOME (read-write) instead of a throwaway temp dir
     --home-clone      copy-on-write clone an existing file or directory into the throwaway home
+                      a requested symlink becomes a relative link to its cloned target
                       (repeatable); writes to clones stay in the sandbox and vanish at exit
     --env-allow        pass through named environment variables from the parent (comma-separated, repeatable);
                        all others are withheld; the child gets OS defaults for PATH, LANG, TERM
@@ -924,10 +925,13 @@ func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) e
 		userHome = real
 	}
 	type cloneSpec struct {
-		spec      string
-		src       string
-		dst       string
-		mergeHome bool
+		spec                string
+		src                 string
+		dst                 string
+		link                string
+		requested, pointsTo string
+		covered             bool
+		mergeHome           bool
 	}
 	clones := make([]cloneSpec, 0, len(specs))
 	for _, spec := range specs {
@@ -947,6 +951,27 @@ func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) e
 			return fmt.Errorf("destination would land inside the source: %s", spec)
 		}
 		cl := cloneSpec{spec: spec, src: src, dst: dst, mergeHome: mergeHome}
+		info, err := os.Lstat(resolved[0])
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			// Resolve parent aliases (such as /var), keeping the link's own name.
+			parent, err := filepath.EvalSymlinks(filepath.Dir(resolved[0]))
+			if err != nil {
+				return err
+			}
+			link := filepath.Join(parent, filepath.Base(resolved[0]))
+			cl.link, _ = cloneDest(link, homeDir, userHome)
+			cl.requested = resolved[0]
+			cl.pointsTo, err = os.Readlink(link)
+			if err != nil {
+				return err
+			}
+			if !filepath.IsAbs(cl.pointsTo) {
+				cl.pointsTo = filepath.Join(parent, cl.pointsTo)
+			}
+		}
 		// A recursive home merge must precede copies that could plant
 		// destination symlinks anywhere in its tree.
 		if mergeHome {
@@ -955,37 +980,40 @@ func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) e
 			clones = append(clones, cl)
 		}
 	}
-	// Overlapping specs are order-dependent during copying, so reject the
-	// combination up front instead of letting a later clone overwrite an
-	// earlier one's output.
+	// A requested link can reuse a target provided by another copy.
+	// Keep ordinary overlapping copies invalid regardless of argument order.
 	for i := range clones {
-		for j := i + 1; j < len(clones); j++ {
-			if pathWithin(clones[i].src, clones[j].src) || pathWithin(clones[j].src, clones[i].src) {
-				return fmt.Errorf("overlapping sources: %s and %s", clones[i].spec, clones[j].spec)
+		inner := &clones[i]
+		for j := range clones {
+			outer := &clones[j]
+			if i == j || !pathWithin(inner.src, outer.src) {
+				continue
+			}
+			if inner.link == "" {
+				if inner.src == outer.src && outer.link != "" {
+					continue
+				}
+				return fmt.Errorf("overlapping sources: %s and %s", inner.spec, outer.spec)
+			}
+			suffix, err := filepath.Rel(outer.src, inner.src)
+			if err != nil {
+				return err
+			}
+			if filepath.Join(outer.dst, suffix) != inner.dst {
+				return fmt.Errorf("inconsistent clone destinations: %s and %s", inner.spec, outer.spec)
+			}
+			// For identical targets let the first link (or an explicit
+			// non-link source) supply the copy.
+			if inner.src != outer.src || outer.link == "" || j < i {
+				inner.covered = true
 			}
 		}
 	}
 	for _, cl := range clones {
-		// Earlier clones may have populated any component, including the leaf.
-		rel, err := filepath.Rel(homeDir, cl.dst)
-		if err != nil {
-			return err
+		if cl.covered {
+			continue
 		}
-		path := homeDir
-		for _, component := range strings.Split(rel, string(filepath.Separator)) {
-			path = filepath.Join(path, component)
-			info, err := os.Lstat(path)
-			if os.IsNotExist(err) {
-				break
-			}
-			if err != nil {
-				return fmt.Errorf("%s: %w", cl.spec, err)
-			}
-			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("%s: symlink in clone destination: %s", cl.spec, path)
-			}
-		}
-		if err := os.MkdirAll(filepath.Dir(cl.dst), 0700); err != nil {
+		if err := prepareCloneDestination(homeDir, cl.dst); err != nil {
 			return fmt.Errorf("%s: %w", cl.spec, err)
 		}
 		src := cl.src
@@ -1009,6 +1037,61 @@ func seedHomeClones(homeDir, tmpDir, userHome, baseDir string, specs []string) e
 		if out, err := exec.Command("/bin/cp", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("%s: cp: %s", cl.spec, strings.TrimSpace(string(out)))
 		}
+	}
+	// Create links last so no subsequent copy can traverse or replace them.
+	for _, cl := range clones {
+		if cl.link == "" {
+			continue
+		}
+		if err := prepareCloneDestination(homeDir, cl.link); err != nil {
+			return fmt.Errorf("%s: %w", cl.spec, err)
+		}
+		// Preserve a path through another requested link (e.g. current/bin/codex)
+		// only when the remaining path leads directly to the cloned target.
+		dst := cl.dst
+		for _, other := range clones {
+			if other.link == "" || other.link == cl.link {
+				continue
+			}
+			suffix, err := filepath.Rel(other.requested, filepath.Clean(cl.pointsTo))
+			if err == nil && filepath.IsLocal(suffix) && filepath.Join(other.src, suffix) == cl.src {
+				dst = filepath.Join(other.link, suffix)
+				break
+			}
+		}
+		target, err := filepath.Rel(filepath.Dir(cl.link), dst)
+		if err != nil {
+			return err
+		}
+		if err := os.Symlink(target, cl.link); err != nil {
+			return fmt.Errorf("%s: %w", cl.spec, err)
+		}
+	}
+	return nil
+}
+
+func prepareCloneDestination(homeDir, dst string) error {
+	// Earlier clones may have populated any component, including the leaf.
+	rel, err := filepath.Rel(homeDir, dst)
+	if err != nil {
+		return err
+	}
+	path := homeDir
+	for _, component := range strings.Split(rel, string(filepath.Separator)) {
+		path = filepath.Join(path, component)
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink in clone destination: %s", path)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return err
 	}
 	return nil
 }

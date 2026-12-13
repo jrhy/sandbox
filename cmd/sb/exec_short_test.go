@@ -1373,3 +1373,68 @@ func TestCloneDestDataVolumeAlias(t *testing.T) {
 		})
 	}
 }
+
+func TestSeedHomeClonesRelativeLink(t *testing.T) {
+	home, overlay := t.TempDir(), t.TempDir()
+	target := filepath.Join(home, "standalone/releases/v1")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	original := filepath.Join(target, "file")
+	if err := os.WriteFile(original, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, "standalone/current")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedHomeClones(overlay, t.TempDir(), home, home, []string{link}); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Join(overlay, "standalone/current")
+	if got, err := os.Readlink(current); err != nil || got != "releases/v1" {
+		t.Fatalf("current = %q, %v, want releases/v1", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(current, "file"), []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{original: "original", filepath.Join(overlay, "standalone/releases/v1/file"): "changed"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v, want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestSeedHomeClonesThroughCurrent(t *testing.T) {
+	home := t.TempDir()
+	release := filepath.Join(home, ".codex/packages/standalone/releases/v1")
+	current := filepath.Join(home, ".codex/packages/standalone/current")
+	bin := filepath.Join(home, ".local/bin/codex")
+	for _, dir := range []string{filepath.Join(release, "bin"), filepath.Dir(bin)} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(release, "bin/codex"), []byte("v1"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(release, current); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(current, "bin/codex"), bin); err != nil {
+		t.Fatal(err)
+	}
+	for _, specs := range [][]string{{current, bin}, {bin, current}} {
+		overlay := t.TempDir()
+		if err := seedHomeClones(overlay, t.TempDir(), home, home, specs); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(overlay, ".local/bin/codex")
+		if got, err := os.Readlink(link); err != nil || got != "../../.codex/packages/standalone/current/bin/codex" {
+			t.Fatalf("codex link = %q, %v", got, err)
+		}
+		if got, err := os.ReadFile(link); err != nil || string(got) != "v1" {
+			t.Fatalf("codex contents = %q, %v", got, err)
+		}
+	}
+}

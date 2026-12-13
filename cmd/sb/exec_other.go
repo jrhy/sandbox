@@ -23,6 +23,7 @@ func init() {
     --allow-write      allow reading and writing an existing file or directory tree (repeatable)
     --home             use an existing directory as HOME (read-write) instead of a throwaway temp dir
     --home-clone      copy-on-write clone an existing file or directory into the throwaway home
+                      a requested symlink becomes a relative link to its cloned target
                       (repeatable); writes to clones stay in the sandbox and vanish at exit
     --env-allow        pass through named environment variables from the parent (comma-separated, repeatable);
                        all others are withheld; the child gets OS defaults for PATH, LANG, TERM`,
