@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -20,20 +21,285 @@ import (
 	"time"
 )
 
-func TestExecLong_AccountLookups(t *testing.T) {
+func TestExecLong_AnonymousIdentity(t *testing.T) {
 	requireLongTest(t)
-	// Check the tools still run and the UID is unchanged before checking
-	// that neither libc nor a direct directory query can resolve the user.
-	code, _, err := runSandboxExecTest(t.TempDir(), []string{"/bin/sh", "-c", `
-		uid=$(/usr/bin/id -u) || exit 1
-		[ "$uid" = "$1" ] || exit 2
-		[ "$(/usr/bin/whoami)" = "$uid" ] || exit 3
-		if /usr/bin/id -F; then exit 4; fi
-		[ -z "$(/usr/bin/dscacheutil -q user -a uid "$uid")" ] || exit 5
-		if /usr/bin/dscl . -read "/Users/$2" RealName; then exit 6; fi
-	`, "sh", strconv.Itoa(os.Getuid()), filepath.Base(userHomeForTests(t))}, nil)
+	hostAccount := filepath.Base(userHomeForTests(t))
+	for _, tc := range []struct {
+		name string
+		opts sandboxProfileOptions
+	}{
+		{name: "default"},
+		{name: "minimal-fs", opts: sandboxProfileOptions{MinimalFS: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseDir := userTempDir(t)
+			var out bytes.Buffer
+			script := `
+set -e
+[ "$USER" = sandbox ]
+[ "$LOGNAME" = sandbox ]
+[ "$SHELL" = /bin/sh ]
+uid=$(id -u)
+[ "$uid" = "$2" ]
+[ "$(id -un)" = sandbox ]
+[ "$(id -un sandbox)" = sandbox ]
+[ "$(id -un "$uid")" = sandbox ]
+[ "$(id -F)" = Sandbox ]
+[ "$(id -Gn)" = sandbox ]
+[ "$(whoami)" = sandbox ]
+[ "$(hostname)" = sandbox ]
+[ "$(logname)" = sandbox ]
+[ "$(sh -c '/usr/bin/id -un')" = sandbox ]
+if id -un "$1" >/dev/null 2>&1; then exit 20; fi
+[ -z "$(/usr/bin/dscacheutil -q user -a uid "$uid")" ]
+if /usr/bin/dscl . -read "/Users/$1" RealName >/dev/null 2>&1; then exit 21; fi
+`
+			code, err := runSandboxExecWithOptions(baseDir, []string{"/bin/sh", "-c", script, "sh", hostAccount, strconv.Itoa(os.Getuid())}, nil, tc.opts, bytes.NewReader(nil), &out, &out)
+			if err != nil || code != 0 {
+				t.Fatalf("anonymous identity checks failed (exit %d, err %v)", code, err)
+			}
+
+			var directOut bytes.Buffer
+			code, err = runSandboxExecWithOptions(baseDir, []string{"/usr/bin/id", "-un"}, nil, tc.opts, bytes.NewReader(nil), &directOut, &directOut)
+			if err != nil || code != 0 || strings.TrimSpace(directOut.String()) != anonymousUserName {
+				t.Fatalf("direct /usr/bin/id failed (exit %d, err %v)", code, err)
+			}
+		})
+	}
+}
+
+func TestExecLong_AnonymousSSHConfig(t *testing.T) {
+	requireLongTest(t)
+	hostAccount := filepath.Base(userHomeForTests(t))
+	for _, tc := range []struct {
+		name string
+		opts sandboxProfileOptions
+	}{
+		{name: "default"},
+		{name: "minimal-fs", opts: sandboxProfileOptions{MinimalFS: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseDir := userTempDir(t)
+			var stdout, stderr bytes.Buffer
+			code, err := runSandboxExecWithOptions(baseDir, []string{"/usr/bin/ssh", "-G", "-F", "/dev/null", "-l", "sandbox", "localhost"}, nil, tc.opts, bytes.NewReader(nil), &stdout, &stderr)
+			output := stdout.String() + stderr.String()
+			if err != nil || code != 0 {
+				t.Fatalf("ssh -G failed (exit %d, err %v)", code, err)
+			}
+			if !regexp.MustCompile(`(?m)^user sandbox$`).MatchString(output) {
+				t.Fatal("ssh -G did not select the anonymous user")
+			}
+			if strings.Contains(output, hostAccount) || strings.Contains(output, "/Users/") {
+				t.Fatal("ssh -G exposed the host account or home")
+			}
+
+			var homeOut bytes.Buffer
+			script := `
+set -e
+home=$HOME
+config=$(ssh -G -F /dev/null -l sandbox localhost)
+printf '%s\n' "$config" | grep -F "user sandbox" >/dev/null
+printf '%s\n' "$config" | grep -F "userknownhostsfile $home/.ssh/known_hosts $home/.ssh/known_hosts2" >/dev/null
+printf '%s\n' "$config" | grep -F "identityfile ~/.ssh/id_ed25519" >/dev/null
+`
+			code, err = runSandboxExecWithOptions(baseDir, []string{"/bin/sh", "-c", script}, nil, tc.opts, bytes.NewReader(nil), &homeOut, &homeOut)
+			if err != nil || code != 0 {
+				t.Fatalf("ssh expanded-path checks failed (exit %d, err %v)", code, err)
+			}
+		})
+	}
+}
+
+func TestExecLong_AnonymousPythonLookups(t *testing.T) {
+	requireLongTest(t)
+	if err := exec.Command("/usr/bin/python3", "-c", "pass").Run(); err != nil {
+		t.Skipf("/usr/bin/python3 unavailable: %v", err)
+	}
+	hostAccount := filepath.Base(userHomeForTests(t))
+	script := `
+import os, pwd, sys
+uid = os.getuid()
+assert pwd.getpwuid(uid).pw_name == "sandbox"
+assert pwd.getpwnam("sandbox").pw_uid == uid
+try:
+    pwd.getpwnam(sys.argv[1])
+except KeyError:
+    pass
+else:
+    raise AssertionError("host account resolved")
+assert [entry.pw_name for entry in pwd.getpwall()] == ["sandbox"]
+`
+	for _, tc := range []struct {
+		name string
+		opts sandboxProfileOptions
+	}{
+		{name: "default"},
+		{name: "minimal-fs", opts: sandboxProfileOptions{MinimalFS: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			code, err := runSandboxExecWithOptions(userTempDir(t), []string{"/usr/bin/python3", "-c", script, hostAccount}, nil, tc.opts, bytes.NewReader(nil), &out, &out)
+			if err != nil || code != 0 {
+				t.Fatalf("python identity lookup checks failed (exit %d, err %v)", code, err)
+			}
+		})
+	}
+}
+
+func TestExecLong_AnonymousSSHKeygen(t *testing.T) {
+	requireLongTest(t)
+	for _, tc := range []struct {
+		name string
+		opts sandboxProfileOptions
+	}{
+		{name: "default"},
+		{name: "minimal-fs", opts: sandboxProfileOptions{MinimalFS: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			keyPath := filepath.Join(baseDir, "test-key")
+			var out bytes.Buffer
+			code, err := runSandboxExecWithOptions(baseDir, []string{"/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath}, nil, tc.opts, bytes.NewReader(nil), &out, &out)
+			if err != nil || code != 0 {
+				t.Fatalf("ssh-keygen failed (exit %d, err %v)", code, err)
+			}
+			publicKey, err := os.ReadFile(keyPath + ".pub")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields := strings.Fields(string(publicKey))
+			if len(fields) < 3 || fields[0] != "ssh-ed25519" {
+				t.Fatal("unexpected public key format")
+			}
+			comment := fields[len(fields)-1]
+			if comment != "sandbox@sandbox" {
+				t.Fatal("default public key comment exposed host identity")
+			}
+		})
+	}
+}
+
+func TestExecLong_AnonymousIdentityFailsClosedWithoutShim(t *testing.T) {
+	requireLongTest(t)
+	baseDir := userTempDir(t)
+	profile := buildProfileForTest(t, baseDir, nil)
+	code, output, err := runSandboxExecWithProfile(baseDir, profile, []string{"/usr/bin/ssh", "-G", "-F", "/dev/null", "-l", "sandbox", "localhost"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code == 0 {
+		t.Fatal("ssh succeeded without the identity shim")
+	}
+	if strings.Contains(output, userHomeForTests(t)) || strings.Contains(output, "/Users/") {
+		t.Fatal("failed lookup exposed host identity")
+	}
+
+	script := `
+set -e
+uid=$(/usr/bin/id -u)
+if /usr/bin/id -un "$1" >/dev/null 2>&1; then exit 1; fi
+if /usr/bin/id -un "$uid" >/dev/null 2>&1; then exit 2; fi
+[ -z "$(/usr/bin/dscacheutil -q user -a uid "$uid")" ]
+`
+	code, output, err = runSandboxExecWithProfile(baseDir, profile, []string{"/bin/sh", "-c", script, "sh", filepath.Base(userHomeForTests(t))}, nil)
 	if err != nil || code != 0 {
-		t.Fatalf("sandbox account checks failed (exit %d, err %v)", code, err)
+		t.Fatalf("account queries were not fail-closed without the shim (exit %d, err %v)", code, err)
+	}
+	if strings.Contains(output, userHomeForTests(t)) || strings.Contains(output, "/Users/") {
+		t.Fatal("failed account query exposed host identity")
+	}
+}
+
+func TestExecLong_AnonymousIdentityConcurrent(t *testing.T) {
+	requireLongTest(t)
+	const runs = 4
+	type result struct {
+		code int
+		out  string
+		err  error
+	}
+	results := make(chan result, runs)
+	baseDirs := make([]string, runs)
+	for i := range baseDirs {
+		baseDirs[i] = userTempDir(t)
+	}
+	for i := 0; i < runs; i++ {
+		go func(i int) {
+			var stdout, stderr bytes.Buffer
+			opts := sandboxProfileOptions{MinimalFS: i%2 == 1}
+			code, err := runSandboxExecWithOptions(baseDirs[i], []string{"/bin/sh", "-c", `[ "$(id -un)" = sandbox ] && printf %s "$HOME"`}, nil, opts, bytes.NewReader(nil), &stdout, &stderr)
+			results <- result{code: code, out: stdout.String(), err: err}
+		}(i)
+	}
+	homes := map[string]bool{}
+	for i := 0; i < runs; i++ {
+		got := <-results
+		if got.err != nil || got.code != 0 || !filepath.IsAbs(got.out) {
+			t.Fatalf("concurrent run %d failed: code=%d err=%v out=%q", i, got.code, got.err, got.out)
+		}
+		if homes[got.out] {
+			t.Fatalf("concurrent runs shared temporary home %q", got.out)
+		}
+		homes[got.out] = true
+	}
+}
+
+func TestExecLong_AnonymousIdentityCleansUpOnCancel(t *testing.T) {
+	requireLongTest(t)
+	tempRoot := t.TempDir()
+	t.Setenv("TMPDIR", tempRoot)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	baseDir := userTempDir(t)
+
+	type result struct {
+		code int
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var out bytes.Buffer
+		code, err := runSandboxExecWithOptionsContext(ctx, baseDir, []string{"/bin/sleep", "30"}, nil, sandboxProfileOptions{MinimalFS: true}, bytes.NewReader(nil), &out, &out)
+		done <- result{code: code, err: err}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		entries, err := os.ReadDir(tempRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "sandbox-tmp.") {
+				cancel()
+				goto cancelled
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sandbox did not create a temporary directory")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+cancelled:
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled sandbox did not exit")
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		entries, err := os.ReadDir(tempRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("temporary files remain after cancellation: %v", entries)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

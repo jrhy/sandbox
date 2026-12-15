@@ -888,6 +888,75 @@ func TestExecShort_WriteMktempShim(t *testing.T) {
 	}
 }
 
+func TestExecShort_AnonymousIdentitySupport(t *testing.T) {
+	t.Parallel()
+	if len(anonymousIdentityLibrary) == 0 {
+		t.Fatal("embedded anonymous identity library is empty")
+	}
+	if !bytes.HasPrefix(anonymousIdentityLibrary, []byte{0xca, 0xfe, 0xba, 0xbe}) {
+		t.Fatal("embedded anonymous identity library is not a Mach-O universal binary")
+	}
+
+	tmpDir := t.TempDir()
+	shimDir, err := writeMktempShim(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libraryPath, err := writeAnonymousIdentityProvider(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(libraryPath); err != nil || info.Size() == 0 {
+		t.Fatalf("anonymous identity library was not written: info=%v err=%v", info, err)
+	}
+	if err := writeAnonymousIdentityShims(shimDir, tmpDir, libraryPath); err != nil {
+		t.Fatal(err)
+	}
+	script, err := os.ReadFile(filepath.Join(shimDir, "_anonymous"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"id", "sh", "ssh", "ssh-keygen"} {
+		link := filepath.Join(shimDir, name)
+		if target, err := os.Readlink(link); err != nil || target != "_anonymous" {
+			t.Fatalf("anonymous shim %s: target=%q err=%v", name, target, err)
+		}
+		if !bytes.Contains(script, []byte(name+")")) {
+			t.Fatalf("anonymous shim script has no mapping for %s", name)
+		}
+	}
+	for _, want := range []string{"DYLD_INSERT_LIBRARIES", "/usr/bin/codesign -f -s -", shellSingleQuote(libraryPath)} {
+		if !bytes.Contains(script, []byte(want)) {
+			t.Fatalf("anonymous shim script is missing %q", want)
+		}
+	}
+}
+
+func TestExecShort_RewriteAnonymousIdentityCommand(t *testing.T) {
+	t.Parallel()
+	shimDir := "/tmp/sb-shims"
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "absolute id", args: []string{"/usr/bin/id", "-un"}, want: "/tmp/sb-shims/id"},
+		{name: "absolute shell", args: []string{"/bin/sh", "-c", "id"}, want: "/tmp/sb-shims/sh"},
+		{name: "absolute ssh", args: []string{"/usr/bin/ssh", "-G", "localhost"}, want: "/tmp/sb-shims/ssh"},
+		{name: "cleaned system path", args: []string{"/usr/bin/../bin/ssh", "-G", "localhost"}, want: "/tmp/sb-shims/ssh"},
+		{name: "bare command uses PATH shim", args: []string{"id", "-un"}, want: "id"},
+		{name: "user-local ssh is not replaced", args: []string{"/opt/homebrew/bin/ssh", "-V"}, want: "/opt/homebrew/bin/ssh"},
+		{name: "relative user ssh is not replaced", args: []string{"./ssh", "-V"}, want: "./ssh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := rewriteAnonymousIdentityCommand(tc.args, shimDir)
+			if got[0] != tc.want {
+				t.Fatalf("command %q rewrote to %q; want %q", tc.args[0], got[0], tc.want)
+			}
+		})
+	}
+}
+
 func TestExecShort_MktempShimArgs(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

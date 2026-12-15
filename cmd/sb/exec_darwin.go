@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -12,9 +13,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,6 +54,36 @@ type sandboxProfileOptions struct {
 
 const localhostNoProxyValue = "localhost,127.0.0.1,::1"
 
+const (
+	anonymousUserName = "sandbox"
+	anonymousShell    = "/bin/sh"
+)
+
+//go:embed anonidentity/libanonidentity.dylib
+var anonymousIdentityLibrary []byte
+
+// These are the identity-aware Apple command-line tools that need a per-run
+// signed copy to load the libc interposer. Other dynamically linked user
+// programs receive the interposer directly through DYLD_INSERT_LIBRARIES.
+var anonymousIdentityTools = map[string]string{
+	"bash":        "/bin/bash",
+	"groups":      "/usr/bin/groups",
+	"hostname":    "/bin/hostname",
+	"id":          "/usr/bin/id",
+	"logname":     "/usr/bin/logname",
+	"python3":     "/usr/bin/python3",
+	"scp":         "/usr/bin/scp",
+	"sftp":        "/usr/bin/sftp",
+	"ssh":         "/usr/bin/ssh",
+	"ssh-add":     "/usr/bin/ssh-add",
+	"ssh-agent":   "/usr/bin/ssh-agent",
+	"ssh-keygen":  "/usr/bin/ssh-keygen",
+	"ssh-keyscan": "/usr/bin/ssh-keyscan",
+	"sh":          "/bin/sh",
+	"whoami":      "/usr/bin/whoami",
+	"zsh":         "/bin/zsh",
+}
+
 func init() {
 	funcs["exec"] = subcommand{
 		`[--minimal-fs] [--gpu] [--no-user] [--allow-read path]... [--allow-write path]... [--home dir] [--home-clone path]... [--env-allow name[,name...]]...
@@ -73,9 +106,16 @@ func init() {
     --env-allow        pass through named environment variables from the parent (comma-separated, repeatable);
                        all others are withheld; the child gets OS defaults for PATH, LANG, TERM
 
-    Open Directory account lookups are blocked by default. Programs that require
-    a username may fail. Numeric IDs and names in accessible paths remain visible.`,
-		"Run a command under a macOS sandbox profile (mktemp shim included)",
+    Account lookups use a throwaway local identity named "sandbox" (display name
+    "Sandbox", shell /bin/sh) whose home matches HOME. Host Open Directory
+    lookups remain denied and fail closed if the local identity shim cannot load.
+    Identity-aware Apple command-line tools run from per-invocation ad-hoc-signed
+    copies so the libc shim can load; their code is unchanged. Raw numeric UID/GID
+    and supplementary group values remain observable to code that invokes the
+    kernel directly, as do hostname/sysctl data, console-user and login-session
+    state, cwd, PATH, symlinks, and file ownership. Paths granted with --allow-read,
+    --allow-write, --home, or --home-clone are visible as supplied.`,
+		"Run a command under a macOS sandbox profile (mktemp and identity shims included)",
 		func(a []string) int {
 			opts, cmdArgs, err := parseSandboxExecArgs(a)
 			if err != nil {
@@ -88,7 +128,9 @@ func init() {
 			if err != nil {
 				die(fmt.Sprintf("cwd: %v", err))
 			}
-			exitCode, err := runSandboxExecWithOptions(baseDir, cmdArgs, nil, opts, os.Stdin, os.Stdout, os.Stderr)
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			exitCode, err := runSandboxExecWithOptionsContext(ctx, baseDir, cmdArgs, nil, opts, os.Stdin, os.Stdout, os.Stderr)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				if exitCode == 0 {
@@ -276,8 +318,15 @@ func runSandboxExec(baseDir string, args []string, envOverride map[string]string
 }
 
 func runSandboxExecWithOptions(baseDir string, args []string, envOverride map[string]string, opts sandboxProfileOptions, stdin io.Reader, stdout io.Writer, stderr io.Writer) (int, error) {
+	return runSandboxExecWithOptionsContext(context.Background(), baseDir, args, envOverride, opts, stdin, stdout, stderr)
+}
+
+func runSandboxExecWithOptionsContext(ctx context.Context, baseDir string, args []string, envOverride map[string]string, opts sandboxProfileOptions, stdin io.Reader, stdout io.Writer, stderr io.Writer) (int, error) {
 	if len(args) == 0 {
 		return exitSubcommandUsage, errors.New("missing command")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	baseDir = filepath.Clean(baseDir)
@@ -376,6 +425,13 @@ func runSandboxExecWithOptions(baseDir string, args []string, envOverride map[st
 	if err != nil {
 		return exitError, fmt.Errorf("mktemp shim: %w", err)
 	}
+	identityLibrary, err := writeAnonymousIdentityProvider(tmpDir)
+	if err != nil {
+		return exitError, fmt.Errorf("anonymous identity provider: %w", err)
+	}
+	if err := writeAnonymousIdentityShims(shimDir, tmpDir, identityLibrary); err != nil {
+		return exitError, fmt.Errorf("anonymous identity shims: %w", err)
+	}
 	pathEnv = shimDir + ":" + pathEnv
 
 	if len(opts.HTTPAllowHosts) > 0 {
@@ -408,26 +464,29 @@ func runSandboxExecWithOptions(baseDir string, args []string, envOverride map[st
 	// PATH to the child. A denied directory can make execvp return EPERM
 	// instead of continuing to later PATH entries. Preserve relative and missing
 	// entries, whose meaning may change after the child starts.
-	pathEnv, err = filterInaccessiblePath(profilePath, baseDir, pathEnv)
+	pathEnv, err = filterInaccessiblePath(ctx, profilePath, baseDir, pathEnv)
 	if err != nil {
 		return exitError, fmt.Errorf("PATH probe: %w", err)
 	}
 
-	cmd := exec.Command("/usr/bin/sandbox-exec", append([]string{"-f", profilePath}, args...)...)
+	cmdArgs := rewriteAnonymousIdentityCommand(args, shimDir)
+	launchArgs := []string{"-f", profilePath, "/usr/bin/env", "DYLD_INSERT_LIBRARIES=" + identityLibrary}
+	launchArgs = append(launchArgs, cmdArgs...)
+	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", launchArgs...)
 	cmd.Dir = baseDir
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	// The child env is sanitized: OS defaults plus --env-allow passthrough,
-	// then sandbox-managed vars, then caller overrides. PATH already includes
-	// the shim; apply it last so command lookup and the PATH-derived sandbox
-	// rules use the same value.
+	// sandbox-managed paths, internal overrides, and finally the fixed identity
+	// and PATH values. This keeps the anonymous identity from silently falling
+	// back to caller-supplied values.
 	cmd.Env = mergeEnv(nil, baseEnv, map[string]string{
 		"HOME":   homeDir,
 		"TMPDIR": tmpDir,
 		"TMP":    tmpDir,
 		"TEMP":   tmpDir,
-	}, envOverride, map[string]string{"PATH": pathEnv})
+	}, envOverride, anonymousIdentityEnv(shimDir), map[string]string{"PATH": pathEnv})
 
 	err = cmd.Run()
 	if err == nil {
@@ -438,6 +497,97 @@ func runSandboxExecWithOptions(baseDir string, args []string, envOverride map[st
 		return exitErr.ProcessState.ExitCode(), nil
 	}
 	return exitError, err
+}
+
+func anonymousIdentityEnv(shimDir string) map[string]string {
+	return map[string]string{
+		"HOSTNAME":              anonymousUserName,
+		"LOGNAME":               anonymousUserName,
+		"SB_ANONYMOUS_SHIM_DIR": shimDir,
+		"SHELL":                 anonymousShell,
+		"USER":                  anonymousUserName,
+	}
+}
+
+func writeAnonymousIdentityProvider(tmpDir string) (string, error) {
+	identityDir := filepath.Join(tmpDir, "anon")
+	if err := os.MkdirAll(filepath.Join(identityDir, "bin"), 0700); err != nil {
+		return "", err
+	}
+	libraryPath := filepath.Join(identityDir, "libanonidentity.dylib")
+	if err := os.WriteFile(libraryPath, anonymousIdentityLibrary, 0444); err != nil {
+		return "", err
+	}
+	return libraryPath, nil
+}
+
+func writeAnonymousIdentityShims(shimDir, tmpDir, libraryPath string) error {
+	binDir := filepath.Join(tmpDir, "anon", "bin")
+	names := make([]string, 0, len(anonymousIdentityTools))
+	for name := range anonymousIdentityTools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var cases strings.Builder
+	for _, name := range names {
+		fmt.Fprintf(&cases, "        %s) source=%s ;;\n", name, shellSingleQuote(anonymousIdentityTools[name]))
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+set -u
+name=${0##*/}
+case "$name" in
+%s        *) exit 125 ;;
+esac
+
+bin_dir=%s
+library=%s
+target=$bin_dir/$name
+
+if [ ! -x "$target" ]; then
+    temporary=$target.$$
+    /bin/cp "$source" "$temporary" || exit 125
+    /bin/chmod u+w "$temporary" || { /bin/rm -f "$temporary"; exit 125; }
+    /usr/bin/codesign --remove-signature "$temporary" >/dev/null 2>&1 || true
+    /usr/bin/codesign -f -s - "$temporary" >/dev/null 2>&1 || { /bin/rm -f "$temporary"; exit 125; }
+    /bin/mv -f "$temporary" "$target" || { /bin/rm -f "$temporary"; exit 125; }
+fi
+
+exec /usr/bin/env "DYLD_INSERT_LIBRARIES=$library" "$target" "$@"
+`, cases.String(), shellSingleQuote(binDir), shellSingleQuote(libraryPath))
+
+	shimPath := filepath.Join(shimDir, "_anonymous")
+	if err := os.WriteFile(shimPath, []byte(script), 0755); err != nil {
+		return err
+	}
+	if err := os.Chmod(shimPath, 0755); err != nil {
+		return err
+	}
+	for _, name := range names {
+		link := filepath.Join(shimDir, name)
+		if err := os.Symlink("_anonymous", link); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rewriteAnonymousIdentityCommand(args []string, shimDir string) []string {
+	if len(args) == 0 || !strings.ContainsRune(args[0], filepath.Separator) {
+		return args
+	}
+	requested := filepath.Clean(args[0])
+	name := filepath.Base(requested)
+	if expected, ok := anonymousIdentityTools[name]; !ok || requested != expected {
+		return args
+	}
+	rewritten := append([]string(nil), args...)
+	rewritten[0] = filepath.Join(shimDir, name)
+	return rewritten
+}
+
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 // mktempShim redirects default invocations to the sandbox-private TMPDIR.
@@ -629,6 +779,9 @@ func buildTmpDirRules(tmpDir string) string {
 	for _, p := range paths {
 		buf.WriteString(fmt.Sprintf("(allow file-read* (subpath %s))\n", quoteProfile(p)))
 		buf.WriteString(fmt.Sprintf("(allow file-write* (subpath %s))\n", quoteProfile(p)))
+		// Identity-aware system tools are executed from per-run copies in this
+		// directory. Keep executable mapping confined to the anonymous shim tree.
+		buf.WriteString(fmt.Sprintf("(allow file-map-executable (subpath %s))\n", quoteProfile(filepath.Join(p, "anon"))))
 	}
 	return buf.String()
 }
@@ -684,7 +837,7 @@ func buildProxyDialer() *net.Dialer {
 
 // filterInaccessiblePath tests directory traversal inside the actual profile.
 // The host check distinguishes denied existing directories from missing ones.
-func filterInaccessiblePath(profilePath, baseDir, pathEnv string) (string, error) {
+func filterInaccessiblePath(ctx context.Context, profilePath, baseDir, pathEnv string) (string, error) {
 	entries := strings.Split(pathEnv, ":")
 	var candidates []string
 	var indexes []int
@@ -703,7 +856,7 @@ func filterInaccessiblePath(profilePath, baseDir, pathEnv string) (string, error
 	}
 	args := []string{"-f", profilePath, "/bin/sh", "-c", `for p do if test -d "$p"; then printf 1; else printf 0; fi; done`, "sb-path-probe"}
 	args = append(args, candidates...)
-	cmd := exec.Command("/usr/bin/sandbox-exec", args...)
+	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", args...)
 	cmd.Dir = baseDir
 	result, err := cmd.Output()
 	if err != nil {
