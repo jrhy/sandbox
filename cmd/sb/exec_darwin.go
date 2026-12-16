@@ -110,10 +110,11 @@ func init() {
     "Sandbox", shell /bin/sh) whose home matches HOME. Host Open Directory
     lookups remain denied and fail closed if the local identity shim cannot load.
     Identity-aware Apple command-line tools run from per-invocation ad-hoc-signed
-    copies so the libc shim can load; their code is unchanged. Raw numeric UID/GID
+    copies so the libc shim can load; their code is unchanged. Login-session
+    tools (who, w, users, last) fail closed. Raw numeric UID/GID
     and supplementary group values remain observable to code that invokes the
-    kernel directly, as do hostname/sysctl data, console-user and login-session
-    state, cwd, PATH, symlinks, and file ownership. Paths granted with --allow-read,
+    kernel directly, as do hostname/sysctl data, console-user state,
+    cwd, PATH, symlinks, and file ownership. Paths granted with --allow-read,
     --allow-write, --home, or --home-clone are visible as supplied.`,
 		"Run a command under a macOS sandbox profile (mktemp and identity shims included)",
 		func(a []string) int {
@@ -693,6 +694,10 @@ func buildSandboxProfileWithOptions(baseDir, baseDirReal, userHome, tmpDir, path
 	buf.WriteString("\n")
 
 	buf.WriteString("(allow file-read* (subpath \"/System\") (subpath \"/usr\") (subpath \"/Library\") (subpath \"/System/Volumes/Data/Library\") (subpath \"/private\") (subpath \"/etc\") (subpath \"/dev\") (subpath \"/bin\") (subpath \"/sbin\"))\n")
+	// Hide live login-session state (who, w, users read utmpx) and login
+	// history (last's wtmp emulation reads the ASL store) so they fail closed.
+	buf.WriteString("(deny file-read* (literal \"/private/var/run/utmpx\"))\n")
+	buf.WriteString("(deny file-read* (subpath \"/private/var/log/asl\"))\n")
 	buf.WriteString("(allow file-map-executable (subpath \"/System\") (subpath \"/usr\") (subpath \"/Library\") (subpath \"/System/Volumes/Data/Library\") (subpath \"/bin\") (subpath \"/sbin\"))\n")
 	buf.WriteString("(allow file-read-metadata (subpath \"/System/Cryptexes/App\") (subpath \"/System/Cryptexes/OS\"))\n")
 	buf.WriteString("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/fd\"))\n")

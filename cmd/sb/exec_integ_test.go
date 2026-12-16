@@ -68,6 +68,28 @@ if /usr/bin/dscl . -read "/Users/$1" RealName >/dev/null 2>&1; then exit 21; fi
 	}
 }
 
+func TestExecLong_LoginSessionTools(t *testing.T) {
+	requireLongTest(t)
+	// who, w, and users read /private/var/run/utmpx and last reads the ASL
+	// store; all four should fail closed rather than show other sessions.
+	code, _, err := runSandboxExecTest(t.TempDir(), []string{"/bin/sh", "-c", `
+		[ -z "$(/usr/bin/who)" ] || exit 1
+		[ -z "$(/usr/bin/users)" ] || exit 2
+		# w still prints its two header lines but must show zero users.
+		wout=$(/usr/bin/w) || exit 3
+		[ "$(printf '%s\n' "$wout" | grep -c '')" -eq 2 ] || exit 4
+		printf '%s\n' "$wout" | head -n 1 | grep -q "0 users" || exit 5
+		printf '%s\n' "$wout" | tail -n +3 | grep -q . && exit 6
+		# last prints only its "wtmp begins" footer with current time.
+		hist=$(/usr/bin/last | grep -v "^$")
+		[ "$(printf '%s\n' "$hist" | grep -c '')" -eq 1 ] || exit 7
+		printf '%s\n' "$hist" | grep -q "wtmp begins" || exit 8
+	`, "sh"}, nil)
+	if err != nil || code != 0 {
+		t.Fatalf("sandbox login-session checks failed (exit %d, err %v)", code, err)
+	}
+}
+
 func TestExecLong_AnonymousSSHConfig(t *testing.T) {
 	requireLongTest(t)
 	hostAccount := filepath.Base(userHomeForTests(t))
