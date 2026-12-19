@@ -24,7 +24,6 @@ func TestSamples(t *testing.T) {
 		{"guesses/watch.txt", "watch"},
 	}
 	for _, c := range cases {
-		c := c
 		t.Run(c.path, func(t *testing.T) {
 			t.Parallel()
 			guesses, err := LoadGuesses(c.path)

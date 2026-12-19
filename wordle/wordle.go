@@ -64,24 +64,25 @@ func GetCandidates(guesses []Guess) ([]Candidate, error) {
 	if Verbose {
 		fmt.Printf("unknown position: %s\n", mustContain)
 	}
-	var regex string
+	var pattern strings.Builder
 	for i := range candidates {
-		var s string
+		var s strings.Builder
 		for k := 'A'; k <= 'Z'; k++ {
 			if _, ok := candidates[i][k]; ok {
-				s += strings.ToLower(string(k))
+				s.WriteString(strings.ToLower(string(k)))
 			}
 		}
-		if len(s) > 1 {
-			s = "[" + s + "]"
+		if s.Len() > 1 {
+			pattern.WriteString("[" + s.String() + "]")
+		} else {
+			pattern.WriteString(s.String())
 		}
-		regex += s
 	}
 	if Verbose {
-		fmt.Printf("searching corncob list for %s\n", regex)
+		fmt.Printf("searching corncob list for %s\n", pattern.String())
 	}
-	corncobMatches := mustGrep(regexp.MustCompile(`^`+regex+`$`), "corncob_lowercase.txt")
-	regex = ""
+	corncobMatches := mustGrep(regexp.MustCompile(`^`+pattern.String()+`$`), "corncob_lowercase.txt")
+	pattern.Reset()
 	for _, match := range corncobMatches {
 		if missingRequired(match, mustContain) {
 			continue
@@ -95,21 +96,21 @@ func GetCandidates(guesses []Guess) ([]Candidate, error) {
 		} else if Verbose {
 			fmt.Printf("corncob %s\n", match)
 		}
-		if len(regex) > 0 {
-			regex += "|"
+		if pattern.Len() > 0 {
+			pattern.WriteString("|")
 		}
-		regex += match
+		pattern.WriteString(match)
 	}
-	if len(regex) == 0 {
+	if pattern.Len() == 0 {
 		if Verbose {
 			fmt.Printf("all matches eliminated\n")
 		}
 		return nil, nil
 	}
 	if Verbose {
-		fmt.Printf("searching 5letter_freq list for %s\n", regex)
+		fmt.Printf("searching 5letter_freq list for %s\n", pattern.String())
 	}
-	freqMatches := mustGrep(regexp.MustCompile(regex), "5letter_freq.txt")
+	freqMatches := mustGrep(regexp.MustCompile(pattern.String()), "5letter_freq.txt")
 	res := make([]Candidate, len(freqMatches))
 	for i := range freqMatches {
 		part := strings.Split(freqMatches[i], " ")
@@ -142,10 +143,8 @@ func missingRequired(match, mustContain string) bool {
 
 func ParseGuesses(b []byte) ([]Guess, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(b))
-	n := 0
 	var guesses []Guess
 	for scanner.Scan() {
-		n++
 		l := scanner.Text()
 		if strings.HasPrefix(l, "#") {
 			continue
@@ -163,6 +162,9 @@ func ParseGuesses(b []byte) ([]Guess, error) {
 			green = cols[2]
 		}
 		guesses = append(guesses, Guess{Word: word, Yellow: yellow, Green: green})
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
 	}
 	return guesses, nil
 }
@@ -252,11 +254,11 @@ func scoreGuess(target, guess string) []int {
 }
 
 func ANSIGuesses(guesses []Guess, colours [][]int) string {
-	var res string
+	var res strings.Builder
 	for i := range guesses {
-		res += colourizeWord(guesses[i].Word, colours[i]) + "\n"
+		res.WriteString(colourizeWord(guesses[i].Word, colours[i]) + "\n")
 	}
-	return res
+	return res.String()
 }
 
 func applyColours(c []int, word, template string, colour int) {
@@ -272,32 +274,32 @@ func applyColours(c []int, word, template string, colour int) {
 
 func colourizeWord(word string, colours []int) string {
 	var cur int
-	var res string
+	var res strings.Builder
 	for i := range word {
 		if colours[i] != cur {
 			if colours[i] > 0 {
-				res += ansi(colours[i])
+				res.WriteString(ansi(colours[i]))
 			} else {
-				res += ansiOff()
+				res.WriteString(ansiOff())
 			}
 			cur = colours[i]
 		}
-		res += string(word[i])
+		res.WriteByte(word[i])
 	}
 	if cur != 0 {
-		res += ansiOff()
+		res.WriteString(ansiOff())
 	}
-	return res
+	return res.String()
 }
 
-func ansi(c int) string { return "\033[" + fmt.Sprintf("%d", c) + "m" }
+func ansi(c int) string { return "\033[" + strconv.Itoa(c) + "m" }
 
 func ansiOff() string { return "\033[0m" }
 
 func findCandidates(guesses []Guess, colours [][]int) ([]map[rune]struct{}, string) {
 	candidates := make([]map[rune]struct{}, 5)
 	var mustContain string
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		candidates[i] = allLetters()
 	}
 	for i := range guesses {
@@ -363,16 +365,15 @@ func mustGrep(exp *regexp.Regexp, path string) []string {
 }
 
 func LoadGuesses(guessFile string) ([]Guess, error) {
-	bytes, err := os.ReadFile(guessFile)
+	data, err := os.ReadFile(guessFile)
 	if err != nil {
 		return nil, err
 	}
-	guesses, err := ParseGuesses(bytes)
+	guesses, err := ParseGuesses(data)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", guessFile, err)
 	}
-	err = NormalizeGuesses(guesses)
-	if err != nil {
+	if err := NormalizeGuesses(guesses); err != nil {
 		return nil, err
 	}
 	return guesses, nil

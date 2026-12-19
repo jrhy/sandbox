@@ -19,15 +19,15 @@ type Flags struct {
 func main() {
 	var f Flags
 	p := flags.NewParser(&f, 0)
-	_, err := p.ParseArgs(os.Args)
+	_, err := p.Parse()
 	if err != nil {
-		fmt.Printf("%v\n", err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if f.GuessFile != "" && f.TargetWord != "" ||
-		f.GuessFile == "" && f.TargetWord == "" {
-		fmt.Printf("usage: wordle -f <guessfile>\n")
-		fmt.Printf("usage: wordle -t/--target word -g guess...\n")
+	if (f.GuessFile != "" && f.TargetWord != "") ||
+		(f.GuessFile == "" && f.TargetWord == "") {
+		fmt.Fprintln(os.Stderr, "usage: wordle -f <guessfile>")
+		fmt.Fprintln(os.Stderr, "usage: wordle -t/--target word -g guess...")
 		os.Exit(1)
 	}
 	if f.Verbose {
@@ -40,14 +40,14 @@ func main() {
 		guesses, err = wordle.GuessesForTarget(f.TargetWord, f.Guesses)
 	}
 	if err != nil {
-		fmt.Printf("%s: %v\n", os.Args[1], err)
+		fmt.Fprintf(os.Stderr, "%s: %v\n", os.Args[0], err)
 		os.Exit(1)
 	}
 	colours := wordle.ColourizeGuesses(guesses)
 	fmt.Printf("%s\n", wordle.ANSIGuesses(guesses, colours))
 	candidates, err := wordle.GetCandidates(guesses)
 	if err != nil {
-		fmt.Printf("%v\n", err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	for _, c := range candidates {
