@@ -64,6 +64,36 @@ A non-JSON or unparseable request body passes through unmodified.
 | `z-ai/glm-5.3-flash` | cohere | yes | pinned cohere (~half of on-demand fireworks); relace hosts full `glm-5.3` only |
 | `typesafe/jev-1.13` | typesafe | yes | `typesafe/zdr` endpoint, strict ZDR; $0.042/Mtok in, $0 out |
 
+## Local-route overrides (opt-in)
+
+`~/.or-pin-proxy-override.json` (or `OR_PIN_OVERRIDE`) can redirect specific
+models to another upstream — e.g. a local oMLX server — without touching pins
+or aliases. OpenRouter stays the default for everything not listed.
+
+```jsonc
+{
+  "routes": {
+    "qwen/qwen4-35b-a3b": {             // exact model id or "prefix/*" glob,
+                                        // matched after alias rewriting
+      "enabled": true,                  // flip to false to disable; re-read
+                                        // per request, no restart needed
+      "baseUrl": "http://127.0.0.1:8000",  // origin only; request path passes through
+      "model": "Jundot--Qwen4-35B-A3B-oQ4h-ngram-mtp",  // body.model rewrite (optional)
+      "keyFile": ".secrets/omlx.key"    // home-relative file whose contents replace
+                                        // the bearer token (optional; omit to
+                                        // forward the client's Authorization as-is)
+    }
+  }
+}
+```
+
+- A missing file means no routes; an unparseable file is warned about on
+  stderr and ignored (traffic falls back to OpenRouter).
+- Routed requests skip pin injection (local upstreams have no provider
+  policy) and log `route=<key> local_model=<model>` instead of `pin=`.
+- Only JSON request bodies (POST/PUT/PATCH) are inspected; other requests
+  (e.g. `GET /v1/models`) always go to OpenRouter.
+
 ## macOS (launchd)
 
 ```sh
