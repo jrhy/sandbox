@@ -1,0 +1,68 @@
+{
+  "listen": "127.0.0.1",
+  "port": 8090,
+  "upstreamHost": "openrouter.ai",
+  "upstreamPrefix": "/api",
+  "pins": {
+    "fireworks-zdr": {
+      "only": [
+        "fireworks"
+      ],
+      "allow_fallbacks": false,
+      "zdr": true,
+      "data_collection": "deny"
+    },
+    "venice-zdr": {
+      "only": [
+        "venice"
+      ],
+      "allow_fallbacks": false,
+      "zdr": true,
+      "data_collection": "deny"
+    },
+    "relace-zdr": {
+      "only": [
+        "relace"
+      ],
+      "allow_fallbacks": false,
+      "zdr": true,
+      "data_collection": "deny"
+    },
+    "cohere-zdr": {
+      "only": [
+        "cohere"
+      ],
+      "allow_fallbacks": false,
+      "zdr": true,
+      "data_collection": "deny"
+    },
+    "typesafe-zdr": {
+      "only": [
+        "typesafe"
+      ],
+      "allow_fallbacks": false,
+      "zdr": true,
+      "data_collection": "deny"
+    },
+    "azure-zdr": {
+      "only": [
+        "azure"
+      ],
+      "allow_fallbacks": false,
+      "zdr": true,
+      "data_collection": "deny"
+    }
+  },
+  "defaultPin": "fireworks-zdr",
+  "modelAliases": {
+    "qwen4": "qwen/qwen4-35b-a3b",
+    "deepseek": "deepseek/deepseek-v4.1-flash-1214"
+  },
+  "modelPins": {
+    "qwen/qwen4-35b-a3b": "venice-zdr",
+    "deepseek/*": "relace-zdr",
+    "z-ai/glm-5.3-flash": "cohere-zdr",
+    "typesafe/jev-*": "typesafe-zdr",
+    "openai/gpt-*": "azure-zdr"
+  }
+}

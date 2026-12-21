@@ -1,0 +1,21 @@
+# systemd USER unit (Linux). Install to ~/.config/systemd/user/or-pin-proxy.service
+# and adjust paths for your user/install layout. Enable with linger:
+#   loginctl enable-linger <user>; systemctl --user enable --now or-pin-proxy.service
+[Unit]
+Description=OpenRouter provider-pin injection proxy (loopback)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node %h/.local/share/or-pin-proxy/proxy.mjs
+Environment=OR_PIN_CONFIG=%h/.config/or-pin-proxy/config.json
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.config/or-pin-proxy
+
+[Install]
+WantedBy=default.target
