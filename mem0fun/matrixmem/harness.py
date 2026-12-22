@@ -10,7 +10,6 @@ from typing import Any
 
 from .bot import BotMessage, MatrixMemoryBot
 from .config import (
-    DEFAULT_KUZU_PATH,
     DEFAULT_MEM0_COLLECTION_NAME,
     DEFAULT_OLLAMA_CHAT_MODEL,
     DEFAULT_OLLAMA_EMBEDDING_DIMS,
@@ -207,7 +206,6 @@ def _build_memory_client(mode: str) -> Any:
     if mode == "real":
         return MemoryClient(
             qdrant_url=_require_env("QDRANT_URL"),
-            kuzu_path=_env_or_default("KUZU_PATH", DEFAULT_KUZU_PATH),
             ollama_base_url=_require_env("OLLAMA_BASE_URL"),
             collection_name=_env_or_default("MEM0_COLLECTION_NAME", DEFAULT_MEM0_COLLECTION_NAME),
             chat_model=_env_or_default("OLLAMA_CHAT_MODEL", DEFAULT_OLLAMA_CHAT_MODEL),

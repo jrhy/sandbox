@@ -23,6 +23,6 @@ RUN python3 -m pip install --upgrade pip \
     && python3 -m pip install -r /tmp/requirements.txt
 
 COPY . /workspace
-RUN mkdir -p /data/archive /data/kuzu /logs
+RUN mkdir -p /data/archive /logs
 
 CMD ["python3", "-c", "import time; print('matrixmem skeleton container ready'); time.sleep(10**9)"]

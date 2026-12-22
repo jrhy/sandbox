@@ -19,7 +19,6 @@ REQUIRED_ENV_VARS = (
     "QDRANT_URL",
 )
 
-DEFAULT_KUZU_PATH = "/data/kuzu/matrixmem.kuzu"
 DEFAULT_MEM0_COLLECTION_NAME = "matrixmem"
 DEFAULT_OLLAMA_CHAT_MODEL = "qwen3.5:9b"
 DEFAULT_OLLAMA_EMBED_MODEL = "mxbai-embed-large"
@@ -37,7 +36,6 @@ class Config:
     matrix_room_id: str
     ollama_base_url: str
     qdrant_url: str
-    kuzu_path: str = DEFAULT_KUZU_PATH
     mem0_collection_name: str = DEFAULT_MEM0_COLLECTION_NAME
     ollama_chat_model: str = DEFAULT_OLLAMA_CHAT_MODEL
     ollama_embed_model: str = DEFAULT_OLLAMA_EMBED_MODEL
@@ -62,7 +60,6 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         matrix_room_id=values["MATRIX_ROOM_ID"],
         ollama_base_url=values["OLLAMA_BASE_URL"],
         qdrant_url=values["QDRANT_URL"],
-        kuzu_path=values.get("KUZU_PATH", DEFAULT_KUZU_PATH),
         mem0_collection_name=values.get(
             "MEM0_COLLECTION_NAME",
             DEFAULT_MEM0_COLLECTION_NAME,

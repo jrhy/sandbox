@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-from pathlib import Path
 import tempfile
 import time
 import uuid
@@ -31,7 +30,6 @@ class RealMem0IntegrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             client = MemoryClient(
                 qdrant_url=qdrant_url,
-                kuzu_path=str(Path(tmpdir) / "matrixmem.kuzu"),
                 ollama_base_url=ollama_base_url,
                 collection_name=collection_name,
             )

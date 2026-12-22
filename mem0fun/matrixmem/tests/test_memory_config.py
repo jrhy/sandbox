@@ -27,13 +27,13 @@ class RecordingMemory:
         )
         return {"messages": messages, "user_id": user_id, "metadata": metadata}
 
-    def search(self, query, user_id=None, filters=None, limit=100, threshold=None, rerank=True):
-        del limit, threshold, rerank
-        if user_id is None:
-            raise AssertionError("search requires user_id")
+    def search(self, query, *, filters=None, top_k=100, threshold=None, **kwargs):
+        del top_k, threshold, kwargs
+        if not filters or filters.get("user_id") is None:
+            raise AssertionError("search requires user_id inside filters")
         call = {
             "query": query,
-            "user_id": user_id,
+            "user_id": filters["user_id"],
             "filters": filters,
         }
         self.search_calls.append(call)
@@ -41,7 +41,7 @@ class RecordingMemory:
 
 
 class MemoryConfigTest(unittest.TestCase):
-    def test_client_builds_mem0_config_with_qdrant_kuzu_and_ollama(self):
+    def test_client_builds_mem0_config_with_qdrant_and_ollama(self):
         with patch.object(memory_module, "Memory", RecordingMemory):
             config = config_module.Config(
                 matrix_homeserver_url="https://matrix.example",
@@ -49,7 +49,6 @@ class MemoryConfigTest(unittest.TestCase):
                 matrix_room_id="!room:example",
                 ollama_base_url="http://host.docker.internal:11434",
                 qdrant_url="http://qdrant:6333",
-                kuzu_path="/data/kuzu/matrixmem.kuzu",
                 mem0_collection_name="matrixmem",
                 ollama_chat_model="qwen3.5:9b",
                 ollama_embed_model="mxbai-embed-large",
@@ -62,9 +61,6 @@ class MemoryConfigTest(unittest.TestCase):
         self.assertEqual(config["vector_store"]["config"]["url"], "http://qdrant:6333")
         self.assertEqual(config["vector_store"]["config"]["collection_name"], "matrixmem")
         self.assertEqual(config["vector_store"]["config"]["embedding_model_dims"], 1024)
-
-        self.assertEqual(config["graph_store"]["provider"], "kuzu")
-        self.assertEqual(config["graph_store"]["config"]["db"], "/data/kuzu/matrixmem.kuzu")
 
         self.assertEqual(config["llm"]["provider"], "ollama")
         self.assertEqual(
@@ -81,23 +77,6 @@ class MemoryConfigTest(unittest.TestCase):
         self.assertEqual(config["embedder"]["config"]["model"], "mxbai-embed-large")
         self.assertEqual(config["embedder"]["config"]["embedding_dims"], 1024)
 
-    def test_client_uses_stable_default_kuzu_path_when_not_provided(self):
-        with patch.object(memory_module, "Memory", RecordingMemory):
-            config = config_module.Config(
-                matrix_homeserver_url="https://matrix.example",
-                matrix_access_token="secret-token",
-                matrix_room_id="!room:example",
-                ollama_base_url="http://host.docker.internal:11434",
-                qdrant_url="http://qdrant:6333",
-            )
-            client = memory_module.MemoryClient.from_config(config)
-
-        self.assertEqual(client.config.kuzu_path, "/data/kuzu/matrixmem.kuzu")
-        self.assertEqual(
-            client.memory.config["graph_store"]["config"]["db"],
-            "/data/kuzu/matrixmem.kuzu",
-        )
-
     def test_add_message_normalizes_metadata_and_adds_source_attribution(self):
         with patch.object(memory_module, "Memory", RecordingMemory):
             config = config_module.Config(
@@ -106,7 +85,6 @@ class MemoryConfigTest(unittest.TestCase):
                 matrix_room_id="!room:example",
                 ollama_base_url="http://host.docker.internal:11434",
                 qdrant_url="http://qdrant:6333",
-                kuzu_path="/data/kuzu/matrixmem.kuzu",
             )
             client = memory_module.MemoryClient.from_config(config)
 
@@ -142,7 +120,6 @@ class MemoryConfigTest(unittest.TestCase):
                 matrix_room_id="!room:example",
                 ollama_base_url="http://host.docker.internal:11434",
                 qdrant_url="http://qdrant:6333",
-                kuzu_path="/data/kuzu/matrixmem.kuzu",
             )
             client = memory_module.MemoryClient.from_config(config)
 
@@ -161,7 +138,10 @@ class MemoryConfigTest(unittest.TestCase):
                 {
                     "query": "What should I do next?",
                     "user_id": "alice",
-                    "filters": {"source_room_id": "!room:example"},
+                    "filters": {
+                        "source_room_id": "!room:example",
+                        "user_id": "alice",
+                    },
                 }
             ],
         )
@@ -197,6 +177,7 @@ class MemoryConfigTest(unittest.TestCase):
                         "source_room_id": "!room:example",
                         "kind": "question",
                         "priority": "high",
+                        "user_id": "alice",
                     },
                 }
             ],
