@@ -60,6 +60,11 @@ That matters for a planner because it keeps the source stream legible. A future 
 
 ### Graph-edge provenance is not verified
 
+> Update (mem0ai 2.x upgrade): Mem0 2.0 removed `graph_store` (Kuzu) support and
+> replaced graph memory with built-in entity linking inside the vector store.
+> The bot no longer returns graph relations, so this gap is moot in its original
+> form; any future relation-like context comes from entity boosts, not a graph DB.
+
 We currently configure Mem0 with Kuzu graph memory, but we do not yet expose or verify per-edge source attribution from our own code.
 
 So:

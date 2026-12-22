@@ -16,13 +16,13 @@ class RecordingMemory:
         instance.config = config
         return instance
 
-    def search(self, query, user_id=None, filters=None, limit=100, threshold=None, rerank=True):
-        del limit, threshold, rerank
-        if user_id is None:
-            raise AssertionError("search requires user_id")
+    def search(self, query, *, filters=None, top_k=100, threshold=None, **kwargs):
+        del top_k, threshold, kwargs
+        if not filters or filters.get("user_id") is None:
+            raise AssertionError("search requires user_id inside filters")
         call = {
             "query": query,
-            "user_id": user_id,
+            "user_id": filters["user_id"],
             "filters": filters,
         }
         self.search_calls.append(call)
@@ -74,7 +74,6 @@ class QueryFlowTest(unittest.TestCase):
                 matrix_room_id="!room:example",
                 ollama_base_url="http://host.docker.internal:11434",
                 qdrant_url="http://qdrant:6333",
-                kuzu_path="/data/kuzu/matrixmem.kuzu",
             )
             return memory_module.MemoryClient.from_config(config)
 
@@ -102,6 +101,7 @@ class QueryFlowTest(unittest.TestCase):
                     "filters": {
                         "kind": "question",
                         "source_room_id": "!room:example",
+                        "user_id": "alice",
                     },
                 }
             ],

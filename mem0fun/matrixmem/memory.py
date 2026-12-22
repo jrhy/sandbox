@@ -7,7 +7,6 @@ from typing import Any, Mapping
 
 from .config import (
     Config,
-    DEFAULT_KUZU_PATH,
     DEFAULT_MEM0_COLLECTION_NAME,
     DEFAULT_OLLAMA_CHAT_MODEL,
     DEFAULT_OLLAMA_EMBEDDING_DIMS,
@@ -30,7 +29,6 @@ except ImportError:  # pragma: no cover - exercised only when dependency is abse
 @dataclass(frozen=True, slots=True)
 class MemoryClientConfig:
     qdrant_url: str
-    kuzu_path: str
     ollama_base_url: str
     collection_name: str = DEFAULT_MEM0_COLLECTION_NAME
     chat_model: str = DEFAULT_OLLAMA_CHAT_MODEL
@@ -43,7 +41,6 @@ class MemoryClient:
         self,
         *,
         qdrant_url: str,
-        kuzu_path: str = DEFAULT_KUZU_PATH,
         ollama_base_url: str,
         collection_name: str = DEFAULT_MEM0_COLLECTION_NAME,
         chat_model: str = DEFAULT_OLLAMA_CHAT_MODEL,
@@ -52,7 +49,6 @@ class MemoryClient:
     ) -> None:
         self.config = MemoryClientConfig(
             qdrant_url=qdrant_url,
-            kuzu_path=kuzu_path,
             ollama_base_url=ollama_base_url,
             collection_name=collection_name,
             chat_model=chat_model,
@@ -65,7 +61,6 @@ class MemoryClient:
     def from_config(cls, config: Config) -> "MemoryClient":
         return cls(
             qdrant_url=config.qdrant_url,
-            kuzu_path=config.kuzu_path,
             ollama_base_url=config.ollama_base_url,
             collection_name=config.mem0_collection_name,
             chat_model=config.ollama_chat_model,
@@ -110,6 +105,9 @@ class MemoryClient:
     ) -> Any:
         search_metadata = self._normalize_metadata(metadata)
         search_metadata["source_room_id"] = room_id
+        # mem0 2.x scopes retrieval through filters; a top-level user_id
+        # argument is rejected.
+        search_metadata["user_id"] = user_id
         logger.info(
             "Searching memory for user_id=%s room_id=%s metadata_keys=%s",
             user_id,
@@ -118,10 +116,15 @@ class MemoryClient:
         )
         search_result = self.memory.search(
             query,
-            user_id=user_id,
             filters=search_metadata,
+            # Restore the mem0 1.x retrieval defaults that 2.0 changed:
+            # a 100-result window and no similarity threshold.
+            top_k=100,
+            threshold=0.0,
         )
         results = self._normalize_search_results(search_result.get("results"))
+        # mem0 2.x no longer returns graph relations (entity linking replaced
+        # graph memory); the key is absent and normalizes to [].
         relations = self._normalize_search_results(search_result.get("relations"))
         logger.info(
             "Memory search returned %d memories and %d relations",
@@ -154,12 +157,6 @@ class MemoryClient:
                     "url": self.config.qdrant_url,
                     "collection_name": self.config.collection_name,
                     "embedding_model_dims": self.config.embedding_dims,
-                },
-            },
-            "graph_store": {
-                "provider": "kuzu",
-                "config": {
-                    "db": self.config.kuzu_path,
                 },
             },
             "embedder": {

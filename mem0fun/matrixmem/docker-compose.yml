@@ -17,7 +17,6 @@ services:
       - path: .env
         required: false
     environment:
-      KUZU_PATH: /data/kuzu/matrixmem.kuzu
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       PYTHONPATH: /workspace
       QDRANT_URL: http://qdrant:6333
@@ -25,7 +24,6 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data/archive:/data/archive
-      - ./data/kuzu:/data/kuzu
       - ./data/nio:/data/nio
       - ./logs:/logs
       - ../:/workspace/mem0fun

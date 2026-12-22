@@ -1,12 +1,11 @@
-# Matrix Mem0 Kuzu Bot
+# Matrix Mem0 Bot
 
-This directory runs the single-user Matrix bot that stores raw events locally, writes memories into Mem0, and keeps the vector and graph stores on disk.
+This directory runs the single-user Matrix bot that stores raw events locally, writes memories into Mem0, and keeps the vector store on disk.
 
 ## What it persists
 
 - `data/archive` for raw Matrix event history
 - `data/qdrant` for Qdrant vector data
-- `data/kuzu` for the local Kuzu database files
 - `data/nio` for matrix-nio sync tokens and client state
 - `logs` for application logs
 
@@ -14,7 +13,6 @@ This directory runs the single-user Matrix bot that stores raw events locally, w
 
 - `qdrant` runs as a Docker service and keeps its storage on `data/qdrant`
 - `app` is the Debian-based Python container that runs the Matrix bot loop
-- Kuzu is embedded in the app container and stored on the bind-mounted `data/kuzu` path
 - raw archive files and bot logs are kept on bind mounts so they survive restarts
 
 ## Start
@@ -23,7 +21,7 @@ From this directory:
 
 ```bash
 cp .env.example .env
-mkdir -p data/archive data/qdrant data/kuzu logs
+mkdir -p data/archive data/qdrant logs
 docker compose up -d --build
 docker compose logs -f app
 ```
@@ -71,11 +69,11 @@ Bring it back later with:
 docker compose up -d
 ```
 
-Because the archive, Qdrant data, Kuzu database, and logs all live on bind mounts, those files remain on disk across restarts and `down`/`up` cycles.
+Because the archive, Qdrant data, and logs all live on bind mounts, those files remain on disk across restarts and `down`/`up` cycles.
 
 ## Harness
 
-The local harness drives the bot without Matrix credentials. It supports a fast mock mode for deterministic checks and a real mode that uses the containerized Mem0, Qdrant, Kuzu, and Ollama stack.
+The local harness drives the bot without Matrix credentials. It supports a fast mock mode for deterministic checks and a real mode that uses the containerized Mem0, Qdrant, and Ollama stack.
 
 Run the deterministic mock scenario on the host:
 

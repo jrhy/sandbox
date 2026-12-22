@@ -25,7 +25,6 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.matrix_room_id, "!room:example")
         self.assertEqual(config.ollama_base_url, "http://host.docker.internal:11434")
         self.assertEqual(config.qdrant_url, "http://qdrant:6333")
-        self.assertEqual(config.kuzu_path, "/data/kuzu/matrixmem.kuzu")
         self.assertEqual(config.mem0_collection_name, "matrixmem")
         self.assertEqual(config.ollama_chat_model, "qwen3.5:9b")
         self.assertEqual(config.ollama_embed_model, "mxbai-embed-large")
@@ -54,7 +53,6 @@ class ConfigTest(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.kuzu_path, "/data/kuzu/matrixmem.kuzu")
         self.assertEqual(config.mem0_collection_name, "matrixmem")
         self.assertEqual(config.ollama_chat_model, "qwen3.5:9b")
         self.assertEqual(config.ollama_embed_model, "mxbai-embed-large")
@@ -96,7 +94,6 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.matrix_room_id, "!room:example")
         self.assertEqual(config.ollama_base_url, "http://host.docker.internal:11434")
         self.assertEqual(config.qdrant_url, "http://qdrant:6333")
-        self.assertEqual(config.kuzu_path, "/data/kuzu/matrixmem.kuzu")
         self.assertEqual(config.mem0_collection_name, "matrixmem")
         self.assertEqual(config.ollama_chat_model, "qwen3.5:9b")
         self.assertEqual(config.ollama_embed_model, "mxbai-embed-large")
