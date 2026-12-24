@@ -1972,3 +1972,49 @@ rm -f "$f"`, "sh", persistent); code != 0 {
 		t.Fatalf("uncreatable tmp path: code=%d err=%v out=%s", code, err, out.String())
 	}
 }
+
+// TestExecLong_PersistentTmpDirScratchIsolated covers the review follow-up:
+// with a shared --tmp-dir, one run's child must not be able to read another
+// run's private scratch (shims, profile, identity), even when it learns the
+// exact path from the shared directory. Run A publishes its mktemp shim path
+// (which lives in A's private scratch) into the shared dir and stays alive;
+// run B cats that path and must be denied.
+func TestExecLong_PersistentTmpDirScratchIsolated(t *testing.T) {
+	requireLongTest(t)
+	parent := userTempDir(t)
+	persistent := filepath.Join(parent, "shared-tmp")
+	opts := sandboxProfileOptions{TmpDir: persistent}
+
+	scriptA := `
+mk=$(command -v mktemp) || exit 1
+echo "$mk" > "$TMPDIR/coord-a"
+i=0
+while [ ! -f "$TMPDIR/go-b" ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
+[ -f "$TMPDIR/go-b" ] || { echo "go-b never appeared"; exit 1; }
+`
+	scriptB := `
+i=0
+while [ ! -f "$TMPDIR/coord-a" ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
+[ -f "$TMPDIR/coord-a" ] || { echo "coord-a never appeared"; exit 1; }
+p=$(cat "$TMPDIR/coord-a")
+if cat "$p" >/dev/null 2>&1; then echo TAMPERED; else echo BLOCKED; fi
+touch "$TMPDIR/go-b"
+`
+	var outA, outB bytes.Buffer
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		code, err := runSandboxExecWithOptions(parent, []string{"/bin/sh", "-c", scriptB}, nil, opts, bytes.NewReader(nil), &outB, &outB)
+		if err != nil || code != 0 {
+			t.Errorf("run B: code=%d err=%v out=%s", code, err, outB.String())
+		}
+	}()
+	code, err := runSandboxExecWithOptions(parent, []string{"/bin/sh", "-c", scriptA}, nil, opts, bytes.NewReader(nil), &outA, &outA)
+	if err != nil || code != 0 {
+		t.Errorf("run A: code=%d err=%v out=%s", code, err, outA.String())
+	}
+	<-doneB
+	if !strings.Contains(outB.String(), "BLOCKED") {
+		t.Errorf("run B could read another run's scratch: out=%s", outB.String())
+	}
+}

@@ -53,9 +53,8 @@ type sandboxProfileOptions struct {
 	// access; sb's own per-exec scratch stays in a private directory
 	// outside it, so concurrent runs cannot see or tamper with each
 	// other's internals. sb never removes the prescribed directory;
-	// cleanup of it is the caller's job. The
-	// SB_EXEC_TMPDIR env var is a fallback when the flag is absent; the
-	// flag wins.
+	// cleanup of it is the caller's job. The SB_EXEC_TMPDIR env var is a
+	// fallback when the flag is absent; the flag wins.
 	TmpDir string
 	// EnvAllow names parent environment variables to pass through to the
 	// child. Without it the child env is sanitized to OS defaults.
@@ -761,6 +760,12 @@ func buildSandboxProfileWithOptions(baseDir, baseDirReal, userHome, tmpDir, path
 	buf.WriteString("(allow file-read-metadata (literal \"/\"))\n")
 	buf.WriteString("(allow file-read-metadata (subpath \"/var\"))\n")
 	buf.WriteString("(allow file-ioctl (subpath \"/dev\"))\n")
+	// Scratch lives under the system temp dir, which the /private allow above
+	// covers (/var resolves to /private/var), so other runs' scratch dirs
+	// would be readable. A deny beats matching allows regardless of rule
+	// order; seatbelt silently ignores regex rules it cannot parse, so the
+	// regexes here stick to constructs verified against sandbox-exec.
+	buf.WriteString(buildSiblingScratchDeny(tmpDir))
 
 	if opts.NoUser {
 		// --no-user: no cwd access, no /Users access. Only system paths,
@@ -842,6 +847,32 @@ func buildTmpDirRules(tmpDir string) string {
 		// Identity-aware system tools are executed from per-run copies in this
 		// directory. Keep executable mapping confined to the anonymous shim tree.
 		buf.WriteString(fmt.Sprintf("(allow file-map-executable (subpath %s))\n", quoteProfile(filepath.Join(p, "anon"))))
+	}
+	return buf.String()
+}
+
+// buildSiblingScratchDeny hides other sb exec runs' scratch directories from
+// this run's child. Scratch lives under the system temp dir, which the
+// system-path allowlist already covers through /private (the canonical home
+// of /var), so without this deny one run's child could read another run's
+// throwaway home, profile, and identity shims. Each rule matches only
+// sandbox-tmp.<n> scratch dirs under one of the two temp-dir spellings and
+// excludes this run's own scratch under both spellings. The spellings are
+// separate rules because seatbelt regexes silently fail to compile (and the
+// rule is dropped) when they use constructs like optional groups.
+func buildSiblingScratchDeny(scratch string) string {
+	excludes := []string{scratch}
+	if real, err := filepath.EvalSymlinks(scratch); err == nil && real != scratch {
+		excludes = append(excludes, real)
+	}
+	var buf bytes.Buffer
+	for _, prefix := range []string{"/private/var/folders", "/var/folders"} {
+		buf.WriteString("(deny file-read*\n  (require-all\n")
+		fmt.Fprintf(&buf, "    (regex #\"^%s/.*/sandbox-tmp\\.[0-9]+\")\n", prefix)
+		for _, p := range excludes {
+			fmt.Fprintf(&buf, "    (require-not (subpath %s))\n", quoteProfile(p))
+		}
+		buf.WriteString("  ))\n")
 	}
 	return buf.String()
 }
