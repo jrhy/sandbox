@@ -1507,3 +1507,44 @@ func TestSeedHomeClonesThroughCurrent(t *testing.T) {
 		}
 	}
 }
+
+// W-0025: --tmp-dir parsing and flag-over-env precedence for the persistent
+// sandbox TMPDIR.
+func TestExecShort_ParseTmpDir(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--tmp-dir", "/tmp/persist-a", "/bin/echo"}, "/tmp/persist-a"},
+		{[]string{"--tmp-dir=/tmp/persist-b", "/bin/echo"}, "/tmp/persist-b"},
+	} {
+		opts, cmd, err := parseSandboxExecArgs(tc.args)
+		if err != nil {
+			t.Errorf("parse %v: %v", tc.args, err)
+			continue
+		}
+		if opts.TmpDir != tc.want {
+			t.Errorf("parse %v: TmpDir = %q, want %q", tc.args, opts.TmpDir, tc.want)
+		}
+		if len(cmd) != 1 || cmd[0] != "/bin/echo" {
+			t.Errorf("parse %v: cmd = %v", tc.args, cmd)
+		}
+	}
+	if _, _, err := parseSandboxExecArgs([]string{"--tmp-dir"}); err == nil {
+		t.Error("--tmp-dir without a value should fail")
+	}
+	if _, _, err := parseSandboxExecArgs([]string{"--tmp-dir=", "/bin/echo"}); err == nil {
+		t.Error("--tmp-dir= with an empty value should fail")
+	}
+}
+
+func TestExecShort_PrescribedTmpDirPrecedence(t *testing.T) {
+	t.Setenv("SB_EXEC_TMPDIR", "/tmp/from-env")
+	if got := prescribedTmpDir(sandboxProfileOptions{}); got != "/tmp/from-env" {
+		t.Errorf("env fallback = %q, want /tmp/from-env", got)
+	}
+	if got := prescribedTmpDir(sandboxProfileOptions{TmpDir: "/tmp/from-flag"}); got != "/tmp/from-flag" {
+		t.Errorf("flag precedence = %q, want /tmp/from-flag", got)
+	}
+}

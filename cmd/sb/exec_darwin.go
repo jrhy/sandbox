@@ -47,6 +47,14 @@ type sandboxProfileOptions struct {
 	// clones live in the sandbox-private home and are deleted at exit, so
 	// writes never reach the originals. Cannot be combined with HomeDir.
 	HomeClone []string
+	// TmpDir, when set, makes $TMPDIR and $TMP inside the sandbox point at
+	// this caller-prescribed path and persist it across sb exec invocations.
+	// The path is created (recursively) if missing. sb removes only its
+	// per-exec sb-run.* scratch subdirectory inside it, never the directory
+	// itself; cleanup of a prescribed path is the caller's job. The
+	// SB_EXEC_TMPDIR env var is a fallback when the flag is absent; the
+	// flag wins.
+	TmpDir string
 	// EnvAllow names parent environment variables to pass through to the
 	// child. Without it the child env is sanitized to OS defaults.
 	EnvAllow []string
@@ -103,6 +111,9 @@ func init() {
     --home-clone      copy-on-write clone an existing file or directory into the throwaway home
                       a requested symlink becomes a relative link to its cloned target
                       (repeatable); writes to clones stay in the sandbox and vanish at exit
+    --tmp-dir          use this caller-named path as $TMPDIR/$TMP inside the sandbox and keep it
+                       across sb exec invocations; created if missing; sb never removes it
+                       (per-run scratch inside it is cleaned up); env fallback SB_EXEC_TMPDIR
     --env-allow        pass through named environment variables from the parent (comma-separated, repeatable);
                        all others are withheld; the child gets OS defaults for PATH, LANG, TERM
 
@@ -217,6 +228,14 @@ func parseSandboxExecArgs(args []string) (sandboxProfileOptions, []string, error
 			remaining = remaining[1:]
 			continue
 		}
+		if v, ok := strings.CutPrefix(a, "--tmp-dir="); ok {
+			if v == "" {
+				return sandboxProfileOptions{}, nil, errors.New("missing value for --tmp-dir")
+			}
+			opts.TmpDir = v
+			remaining = remaining[1:]
+			continue
+		}
 		if v, ok := strings.CutPrefix(a, "--env-allow="); ok {
 			if v == "" {
 				return sandboxProfileOptions{}, nil, errors.New("missing value for --env-allow")
@@ -241,6 +260,12 @@ func parseSandboxExecArgs(args []string) (sandboxProfileOptions, []string, error
 				return sandboxProfileOptions{}, nil, errors.New("missing value for --home-clone")
 			}
 			opts.HomeClone = append(opts.HomeClone, remaining[1])
+			remaining = remaining[1:]
+		case "--tmp-dir":
+			if len(remaining) < 2 || remaining[1] == "" {
+				return sandboxProfileOptions{}, nil, errors.New("missing value for --tmp-dir")
+			}
+			opts.TmpDir = remaining[1]
 			remaining = remaining[1:]
 		case "--allow-read", "--allow-write":
 			if len(remaining) < 2 || remaining[1] == "" {
@@ -314,6 +339,15 @@ func parseSandboxExecArgs(args []string) (sandboxProfileOptions, []string, error
 	return opts, remaining, nil
 }
 
+// prescribedTmpDir returns the caller-prescribed persistent tmp path: the
+// --tmp-dir flag wins over the SB_EXEC_TMPDIR environment fallback.
+func prescribedTmpDir(opts sandboxProfileOptions) string {
+	if opts.TmpDir != "" {
+		return opts.TmpDir
+	}
+	return os.Getenv("SB_EXEC_TMPDIR")
+}
+
 func runSandboxExec(baseDir string, args []string, envOverride map[string]string, stdin io.Reader, stdout io.Writer, stderr io.Writer) (int, error) {
 	return runSandboxExecWithOptions(baseDir, args, envOverride, sandboxProfileOptions{}, stdin, stdout, stderr)
 }
@@ -348,9 +382,33 @@ func runSandboxExecWithOptionsContext(ctx context.Context, baseDir string, args 
 		tmpBase = "/tmp"
 	}
 
+	// Scratch holds per-exec sandbox internals (profile, throwaway home,
+	// shims, anonymous identity). By default it is a fresh dir removed at
+	// exit. With a caller-prescribed persistent tmp (flag or SB_EXEC_TMPDIR)
+	// the scratch becomes an sb-run.* subdirectory of it and the child sees
+	// the persistent path as $TMPDIR/$TMP; sb only ever removes its own
+	// scratch, never the prescribed directory.
+	persistentTmp := prescribedTmpDir(opts)
 	tmpDir, err := os.MkdirTemp(tmpBase, "sandbox-tmp.")
 	if err != nil {
 		return exitError, fmt.Errorf("tmpdir: %w", err)
+	}
+	childTmp := tmpDir
+	if persistentTmp != "" {
+		abs, aerr := filepath.Abs(persistentTmp)
+		if aerr != nil {
+			return exitError, fmt.Errorf("--tmp-dir: %w", aerr)
+		}
+		if merr := os.MkdirAll(abs, 0700); merr != nil {
+			return exitError, fmt.Errorf("--tmp-dir: cannot create %s: %w", abs, merr)
+		}
+		scratch, serr := os.MkdirTemp(abs, "sb-run.")
+		if serr != nil {
+			return exitError, fmt.Errorf("--tmp-dir: %w", serr)
+		}
+		tmpDir = scratch
+		childTmp = abs
+		opts.AllowWrite = append(opts.AllowWrite, abs)
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -484,9 +542,9 @@ func runSandboxExecWithOptionsContext(ctx context.Context, baseDir string, args 
 	// back to caller-supplied values.
 	cmd.Env = mergeEnv(nil, baseEnv, map[string]string{
 		"HOME":   homeDir,
-		"TMPDIR": tmpDir,
-		"TMP":    tmpDir,
-		"TEMP":   tmpDir,
+		"TMPDIR": childTmp,
+		"TMP":    childTmp,
+		"TEMP":   childTmp,
 	}, envOverride, anonymousIdentityEnv(shimDir), map[string]string{"PATH": pathEnv})
 
 	err = cmd.Run()

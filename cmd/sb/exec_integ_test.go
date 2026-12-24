@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1864,5 +1865,100 @@ func TestExecLong_HomeCloneWithNoUser(t *testing.T) {
 	}
 	if string(original) != "seeded\n" {
 		t.Fatalf("original modified: %q", string(original))
+	}
+}
+
+// TestExecLong_PersistentTmpDir covers W-0025: a caller-prescribed persistent
+// $TMPDIR that survives across sb exec invocations, is created when missing,
+// is granted profile access, routes mktemp inside itself, tolerates concurrent
+// users, and is never removed by sb (only the per-run sb-run.* scratch is).
+func TestExecLong_PersistentTmpDir(t *testing.T) {
+	requireLongTest(t)
+	parent := userTempDir(t)
+	persistent := filepath.Join(parent, "prescribed", "tmp") // must not exist yet
+
+	if _, err := os.Stat(persistent); !os.IsNotExist(err) {
+		t.Fatalf("precondition: %s should not exist: %v", persistent, err)
+	}
+	opts := sandboxProfileOptions{TmpDir: persistent}
+	run := func(script string, extraArgs ...string) (int, string) {
+		var out bytes.Buffer
+		args := append([]string{"/bin/sh", "-c", script}, extraArgs...)
+		code, err := runSandboxExecWithOptions(parent, args, nil, opts, bytes.NewReader(nil), &out, &out)
+		if err != nil {
+			t.Fatalf("sb exec: %v (output: %s)", err, out.String())
+		}
+		return code, out.String()
+	}
+
+	// 1) Created recursively; $TMPDIR and $TMP equal the prescribed path exactly.
+	if code, out := run(`[ "$TMPDIR" = "$1" ] || { echo "TMPDIR=$TMPDIR want $1"; exit 1; }
+[ "$TMP" = "$1" ] || { echo "TMP=$TMP want $1"; exit 1; }`, "sh", persistent); code != 0 {
+		t.Fatalf("prescribed TMPDIR not exact: exit %d, %s", code, out)
+	}
+
+	// 2) A file written in one invocation is readable in the next.
+	if code, out := run(`echo staged-artifact > "$TMPDIR/probe"`, "sh", persistent); code != 0 {
+		t.Fatalf("write failed: exit %d, %s", code, out)
+	}
+	if code, out := run(`[ "$(cat "$TMPDIR/probe")" = staged-artifact ] || { echo "probe missing or wrong"; exit 1; }`, "sh", persistent); code != 0 {
+		t.Fatalf("cross-invocation read failed: exit %d, %s", code, out)
+	}
+
+	// 3) mktemp routes inside the prescribed dir.
+	if code, out := run(`f=$(mktemp "$TMPDIR/mk.XXXXXX") || exit 1
+case "$f" in "$1"/*) ;; *) echo "mktemp outside TMPDIR: $f"; exit 1 ;; esac
+rm -f "$f"`, "sh", persistent); code != 0 {
+		t.Fatalf("mktemp routing failed: exit %d, %s", code, out)
+	}
+
+	// 4) Concurrent invocations sharing the dir complete without cross-talk.
+	var wg sync.WaitGroup
+	codes := make([]int, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			var out bytes.Buffer
+			script := fmt.Sprintf(`echo run%d > "$TMPDIR/concurrent-%d" && cat "$TMPDIR/concurrent-%d" >/dev/null`, i, i, i)
+			code, err := runSandboxExecWithOptions(parent, []string{"/bin/sh", "-c", script}, nil, opts, bytes.NewReader(nil), &out, &out)
+			if err != nil {
+				t.Errorf("concurrent run %d: %v (%s)", i, err, out.String())
+			}
+			codes[i] = code
+		}(i)
+	}
+	wg.Wait()
+	for i, code := range codes {
+		if code != 0 {
+			t.Errorf("concurrent run %d exited %d", i, code)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := os.Stat(filepath.Join(persistent, fmt.Sprintf("concurrent-%d", i))); err != nil {
+			t.Errorf("concurrent artifact %d missing: %v", i, err)
+		}
+	}
+
+	// 5) sb kept the prescribed dir and its caller files; per-run scratch is gone.
+	if _, err := os.Stat(filepath.Join(persistent, "probe")); err != nil {
+		t.Errorf("prescribed dir was modified/removed by sb: %v", err)
+	}
+	entries, err := os.ReadDir(persistent)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "sb-run.") {
+			t.Errorf("sb left scratch behind: %s", e.Name())
+		}
+	}
+
+	// 6) An uncreatable prescribed path fails clearly, naming the path.
+	var out bytes.Buffer
+	bad := sandboxProfileOptions{TmpDir: "/SystemLibStubW0025/tmp"}
+	code, err := runSandboxExecWithOptions(parent, []string{"/bin/true"}, nil, bad, bytes.NewReader(nil), &out, &out)
+	if err == nil || !strings.Contains(err.Error(), "/SystemLibStubW0025/tmp") {
+		t.Fatalf("uncreatable tmp path: code=%d err=%v out=%s", code, err, out.String())
 	}
 }
