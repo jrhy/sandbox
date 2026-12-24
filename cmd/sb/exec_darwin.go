@@ -49,9 +49,11 @@ type sandboxProfileOptions struct {
 	HomeClone []string
 	// TmpDir, when set, makes $TMPDIR and $TMP inside the sandbox point at
 	// this caller-prescribed path and persist it across sb exec invocations.
-	// The path is created (recursively) if missing. sb removes only its
-	// per-exec sb-run.* scratch subdirectory inside it, never the directory
-	// itself; cleanup of a prescribed path is the caller's job. The
+	// The path is created (recursively) if missing and granted read/write
+	// access; sb's own per-exec scratch stays in a private directory
+	// outside it, so concurrent runs cannot see or tamper with each
+	// other's internals. sb never removes the prescribed directory;
+	// cleanup of it is the caller's job. The
 	// SB_EXEC_TMPDIR env var is a fallback when the flag is absent; the
 	// flag wins.
 	TmpDir string
@@ -113,7 +115,7 @@ func init() {
                       (repeatable); writes to clones stay in the sandbox and vanish at exit
     --tmp-dir          use this caller-named path as $TMPDIR/$TMP inside the sandbox and keep it
                        across sb exec invocations; created if missing; sb never removes it
-                       (per-run scratch inside it is cleaned up); env fallback SB_EXEC_TMPDIR
+                       (sb's own scratch stays outside it); env fallback SB_EXEC_TMPDIR
     --env-allow        pass through named environment variables from the parent (comma-separated, repeatable);
                        all others are withheld; the child gets OS defaults for PATH, LANG, TERM
 
@@ -383,16 +385,17 @@ func runSandboxExecWithOptionsContext(ctx context.Context, baseDir string, args 
 	}
 
 	// Scratch holds per-exec sandbox internals (profile, throwaway home,
-	// shims, anonymous identity). By default it is a fresh dir removed at
-	// exit. With a caller-prescribed persistent tmp (flag or SB_EXEC_TMPDIR)
-	// the scratch becomes an sb-run.* subdirectory of it and the child sees
-	// the persistent path as $TMPDIR/$TMP; sb only ever removes its own
-	// scratch, never the prescribed directory.
+	// shims, anonymous identity) in a fresh private dir removed at exit.
+	// With a caller-prescribed persistent tmp (flag or SB_EXEC_TMPDIR) the
+	// child sees that path as $TMPDIR/$TMP instead, but the scratch stays
+	// here: the prescribed dir is shared across invocations, so sb's
+	// internals must not live in it.
 	persistentTmp := prescribedTmpDir(opts)
 	tmpDir, err := os.MkdirTemp(tmpBase, "sandbox-tmp.")
 	if err != nil {
 		return exitError, fmt.Errorf("tmpdir: %w", err)
 	}
+	defer os.RemoveAll(tmpDir)
 	childTmp := tmpDir
 	if persistentTmp != "" {
 		abs, aerr := filepath.Abs(persistentTmp)
@@ -402,15 +405,9 @@ func runSandboxExecWithOptionsContext(ctx context.Context, baseDir string, args 
 		if merr := os.MkdirAll(abs, 0700); merr != nil {
 			return exitError, fmt.Errorf("--tmp-dir: cannot create %s: %w", abs, merr)
 		}
-		scratch, serr := os.MkdirTemp(abs, "sb-run.")
-		if serr != nil {
-			return exitError, fmt.Errorf("--tmp-dir: %w", serr)
-		}
-		tmpDir = scratch
 		childTmp = abs
 		opts.AllowWrite = append(opts.AllowWrite, abs)
 	}
-	defer os.RemoveAll(tmpDir)
 
 	profileFile, err := os.CreateTemp(tmpDir, "sandbox.profile.")
 	if err != nil {

@@ -1871,7 +1871,8 @@ func TestExecLong_HomeCloneWithNoUser(t *testing.T) {
 // TestExecLong_PersistentTmpDir covers W-0025: a caller-prescribed persistent
 // $TMPDIR that survives across sb exec invocations, is created when missing,
 // is granted profile access, routes mktemp inside itself, tolerates concurrent
-// users, and is never removed by sb (only the per-run sb-run.* scratch is).
+// users, and is never removed by sb. sb's own scratch stays in a private
+// per-run directory outside the prescribed path.
 func TestExecLong_PersistentTmpDir(t *testing.T) {
 	requireLongTest(t)
 	parent := userTempDir(t)
@@ -1940,7 +1941,8 @@ rm -f "$f"`, "sh", persistent); code != 0 {
 		}
 	}
 
-	// 5) sb kept the prescribed dir and its caller files; per-run scratch is gone.
+	// 5) sb kept the prescribed dir and its caller files, and left no
+	// scratch of its own inside it.
 	if _, err := os.Stat(filepath.Join(persistent, "probe")); err != nil {
 		t.Errorf("prescribed dir was modified/removed by sb: %v", err)
 	}
@@ -1948,10 +1950,18 @@ rm -f "$f"`, "sh", persistent); code != 0 {
 	if err != nil {
 		t.Fatalf("readdir: %v", err)
 	}
+	want := map[string]bool{"probe": true}
+	for i := 0; i < 3; i++ {
+		want[fmt.Sprintf("concurrent-%d", i)] = true
+	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "sb-run.") {
-			t.Errorf("sb left scratch behind: %s", e.Name())
+		if !want[e.Name()] {
+			t.Errorf("unexpected entry in prescribed dir (sb scratch?): %s", e.Name())
 		}
+		delete(want, e.Name())
+	}
+	for name := range want {
+		t.Errorf("expected caller file missing from prescribed dir: %s", name)
 	}
 
 	// 6) An uncreatable prescribed path fails clearly, naming the path.
