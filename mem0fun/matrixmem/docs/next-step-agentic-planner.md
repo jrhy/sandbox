@@ -58,22 +58,21 @@ That matters for a planner because it keeps the source stream legible. A future 
 
 ## What V1 Does Not Yet Guarantee
 
-### Graph-edge provenance is not verified
+### Relation-style context is not returned
 
-> Update (mem0ai 2.x upgrade): Mem0 2.0 removed `graph_store` (Kuzu) support and
-> replaced graph memory with built-in entity linking inside the vector store.
-> The bot no longer returns graph relations, so this gap is moot in its original
-> form; any future relation-like context comes from entity boosts, not a graph DB.
-
-We currently configure Mem0 with Kuzu graph memory, but we do not yet expose or verify per-edge source attribution from our own code.
+Mem0 2.x removed `graph_store` support and uses built-in entity linking inside
+the vector store. The bot no longer returns graph relations; any entity-link
+ranking signal is advisory and is not exposed as a durable graph edge.
 
 So:
 
 - raw event provenance exists
 - vector memory provenance exists
-- graph-edge provenance should be treated as an open gap, not an established invariant
+- relation-style context should be treated as advisory, not established provenance
 
-Before an agentic planner starts revisiting or mutating graph relationships automatically, we should close this gap or be explicit that graph edges are advisory rather than canonical.
+Before an agentic planner starts revisiting or mutating relation-like context
+automatically, we should be explicit that entity-link signals are advisory
+rather than canonical.
 
 ### Planner metadata is not populated yet
 
@@ -94,7 +93,7 @@ The planner doc should therefore treat them as next-step extensions, not as exis
 We now have:
 
 - automated mock-mode harness coverage
-- manual real-mode harness verification against Mem0, Qdrant, Kuzu, and Ollama
+- manual real-mode harness verification against Mem0, Qdrant, and Ollama
 - manual restart/persistence verification
 
 That is enough for v1 confidence, but not yet enough for unattended planner development. A future planner should ideally inherit at least one automated real-stack regression path.
@@ -107,17 +106,17 @@ Any planner-oriented work should preserve these properties:
 2. Derived memories must keep source event attribution.
 3. Room scoping must remain explicit at retrieval time.
 4. Metadata keys added for planning should remain stable once introduced.
-5. New edge types should begin as proposals or reviewed additions, not automatic canonical mutations.
+5. New relation-like context should begin as proposals or reviewed additions, not automatic canonical mutations.
 
-The fifth point is especially important. The current system is still trustworthy partly because it is conservative. A planner that freely invents durable relation types would make the graph harder to reason about and harder to repair.
+The fifth point is especially important. The current system is still trustworthy partly because it is conservative. A planner that freely invents durable relation types would make the memory store harder to reason about and harder to repair.
 
 ## Safe Next Steps
 
 The next planner-oriented increments should be:
 
 1. Add explicit extracted metadata fields for `kind`, `status`, `energy`, and `location`.
-2. Verify what Mem0's Kuzu path actually stores for graph relations and whether source attribution can be recovered or supplemented.
+2. Verify what Mem0 2.x entity linking actually stores and whether source attribution can be recovered or supplemented.
 3. Add a real-stack regression harness mode that can run unattended, even if it stays slower than mock mode.
-4. Introduce planner suggestions as read-only recommendations before allowing any autonomous memory or graph mutations.
+4. Introduce planner suggestions as read-only recommendations before allowing any autonomous memory or relation-like mutations.
 
 That path keeps the current bot useful as a primary interface while preserving the "agentic planner" as the next-step aspiration rather than collapsing into premature autonomy.
